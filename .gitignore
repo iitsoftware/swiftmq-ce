@@ -1,7 +1,4 @@
-distribution/target
-router/target
-swiftlets/*/target
-testsuite/target
+target/
 .idea
 .DS_Store
 *.iml
