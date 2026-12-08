@@ -205,18 +205,17 @@ public class TopicBroker extends AbstractQueue {
         try {
             if (ctx.traceSpace.enabled)
                 ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "unsubscribe " + topicSubscription);
+            brokerSubscriberIds.clear(topicSubscription.getBrokerSubscriberId());
             String topicName = topicSubscription.getTopicName();
             PredicateNode node = (PredicateNode) subscriptions.get(topicName);
             if (node != null) {
-                // frees the broker subscriber id when the subscription is removed
                 node.removeSubscription(topicSubscription, false);
                 if (node.isEmpty()) {
                     subscriptions.remove(topicName);
                     if (ctx.traceSpace.enabled)
                         ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "removing node " + node);
                 }
-            } else
-                brokerSubscriberIds.clear(topicSubscription.getBrokerSubscriberId());
+            }
         } finally {
             lock.unlock();
         }
@@ -278,8 +277,8 @@ public class TopicBroker extends AbstractQueue {
                 TopicSubscription topicSubscription = new TopicSubscription(topicInfo, this);
                 TopicSubscription ts = node.getSubscription(topicSubscription);
                 if (ts != null) {
+                    brokerSubscriberIds.clear(ts.getBrokerSubscriberId());
                     if (ts.isAnnounced()) {
-                        // still a dynamic subscription of that router, keeps its broker subscriber id
                         ts.setStaticSubscription(false);
                         ts.setKeepOnUnsubscribe(false);
                     } else
@@ -733,7 +732,7 @@ public class TopicBroker extends AbstractQueue {
                                 if (ctx.traceSpace.enabled)
                                     ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "publishToNode, sub=" + sub + ", that seems ok...");
                                 // check if sub has already transaction
-                                TopicSubscriberTransaction subTransaction = transaction.getTopicSubscriberTransaction(sub);
+                                TopicSubscriberTransaction subTransaction = transaction.getTopicSubscriberTransaction(sub.getBrokerSubscriberId());
                                 if (subTransaction == null) {
                                     if (ctx.traceSpace.enabled)
                                         ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "publishToNode, sub=" + sub + ", creating new subscriber transaction");
@@ -920,15 +919,11 @@ public class TopicBroker extends AbstractQueue {
                     ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "PredicateNode '" + toString() + "' must keep subscriber!");
                 return;
             }
-            int idx = subscribers.indexOf(subscriber);
-            if (idx == -1) {
-                if (ctx.traceSpace.enabled)
-                    ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "PredicateNode '" + toString() + "' subscriber not found: " + subscriber);
-                return;
-            }
-            TopicSubscription removed = removeSubscriptionAt(idx);
+            subscribers.remove(subscriber);
+            if (!subscriber.isRemote())
+                localCount--;
             if (ctx.traceSpace.enabled)
-                ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "PredicateNode '" + toString() + "' removing subscriber: " + removed + ", count = " + subscribers.size());
+                ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "PredicateNode '" + toString() + "' removing subscriber: " + subscriber + ", count = " + subscribers.size());
         }
 
         void removeRemoteSubscriptions(String destination) {
@@ -939,21 +934,12 @@ public class TopicBroker extends AbstractQueue {
                         if (ctx.traceSpace.enabled)
                             ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "PredicateNode '" + toString() + "' must keep subscriber!");
                     } else {
-                        removeSubscriptionAt(i);
+                        subscribers.remove(i);
                         if (ctx.traceSpace.enabled)
                             ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "PredicateNode '" + toString() + "' removing remote subscriber: " + subscriber + ", count = " + subscribers.size());
                     }
                 }
             }
-        }
-
-        // The only place a subscription leaves a node, so its broker subscriber id is freed exactly once
-        private TopicSubscription removeSubscriptionAt(int idx) {
-            TopicSubscription removed = subscribers.remove(idx);
-            if (!removed.isRemote())
-                localCount--;
-            brokerSubscriberIds.clear(removed.getBrokerSubscriberId());
-            return removed;
         }
 
         TopicSubscription getSubscription(TopicSubscription subscriber) {

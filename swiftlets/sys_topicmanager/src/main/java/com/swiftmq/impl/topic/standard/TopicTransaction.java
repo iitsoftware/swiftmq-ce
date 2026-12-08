@@ -25,16 +25,12 @@ import com.swiftmq.tools.concurrent.AsyncCompletionCallback;
 import com.swiftmq.tools.concurrent.CallbackJoin;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
 public class TopicTransaction {
     TopicManagerContext ctx = null;
     int transactionId = -1;
     TopicSubscriberTransaction[] subscriberTransactions = null;
-    // Subscriber transactions whose broker subscriber id was reassigned to another subscription
-    // while this transaction was open. They are completed together with subscriberTransactions.
-    List<TopicSubscriberTransaction> displacedTransactions = null;
     CompositeStoreTransaction parentTx = null;
 
     protected TopicTransaction(TopicManagerContext ctx) {
@@ -47,7 +43,7 @@ public class TopicTransaction {
 
     public void lockQueues() {
         if (subscriberTransactions != null) {
-            for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+            for (TopicSubscriberTransaction sub : subscriberTransactions) {
                 if (sub != null)
                     sub.getTransaction().lockQueue();
             }
@@ -56,11 +52,11 @@ public class TopicTransaction {
 
     public void unlockQueues() {
         if (subscriberTransactions != null) {
-            for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+            for (TopicSubscriberTransaction sub : subscriberTransactions) {
                 if (sub != null)
                     sub.getTransaction().unlockQueue(false);   // it is never called async
             }
-            clearSubscriberTransactions();
+            subscriberTransactions = null;
         }
     }
 
@@ -82,51 +78,16 @@ public class TopicTransaction {
         subscriberTransactions[brokerSubscriberId] = topicSubscriberTransaction;
     }
 
-    private TopicSubscriberTransaction getTopicSubscriberTransaction(int brokerSubscriberId) {
+    protected TopicSubscriberTransaction getTopicSubscriberTransaction(int brokerSubscriberId) {
         if (subscriberTransactions == null || subscriberTransactions.length - 1 < brokerSubscriberId)
             return null;
         return subscriberTransactions[brokerSubscriberId];
     }
 
-    /**
-     * Returns the subscriber transaction of this subscription or null if it has none yet.
-     * Broker subscriber ids are reused once a subscription is removed. If the slot of the id holds
-     * the transaction of a removed subscription, it is moved to the displaced transactions (so it is
-     * still prepared, committed or rolled back with this transaction) and the slot is freed for the
-     * new subscription.
-     */
-    protected TopicSubscriberTransaction getTopicSubscriberTransaction(TopicSubscription subscription) {
-        int brokerSubscriberId = subscription.getBrokerSubscriberId();
-        TopicSubscriberTransaction subTransaction = getTopicSubscriberTransaction(brokerSubscriberId);
-        if (subTransaction != null && subTransaction.getTopicSubscription() != subscription) {
-            if (displacedTransactions == null)
-                displacedTransactions = new ArrayList<>();
-            displacedTransactions.add(subTransaction);
-            subscriberTransactions[brokerSubscriberId] = null;
-            return null;
-        }
-        return subTransaction;
-    }
-
-    // Entries may be null; only valid while subscriberTransactions != null
-    private List<TopicSubscriberTransaction> allSubscriberTransactions() {
-        List<TopicSubscriberTransaction> all = Arrays.asList(subscriberTransactions);
-        if (displacedTransactions == null)
-            return all;
-        all = new ArrayList<>(all);
-        all.addAll(displacedTransactions);
-        return all;
-    }
-
-    private void clearSubscriberTransactions() {
-        subscriberTransactions = null;
-        displacedTransactions = null;
-    }
-
     protected void prepare(XidImpl globalTxId) throws Exception {
         if (subscriberTransactions == null)
             return;
-        for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+        for (TopicSubscriberTransaction sub : subscriberTransactions) {
             if (sub != null) {
                 try {
                     sub.prepare(globalTxId);
@@ -140,7 +101,7 @@ public class TopicTransaction {
         if (subscriberTransactions == null)
             return 0;
         long delay = 0;
-        for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+        for (TopicSubscriberTransaction sub : subscriberTransactions) {
             if (sub != null) {
                 try {
                     delay = Math.max(delay, sub.commit(globalTxId));
@@ -148,21 +109,21 @@ public class TopicTransaction {
                 }
             }
         }
-        clearSubscriberTransactions();
+        subscriberTransactions = null;
         return delay;
     }
 
     protected void rollback(XidImpl globalTxId) throws Exception {
         if (subscriberTransactions == null)
             return;
-        for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+        for (TopicSubscriberTransaction sub : subscriberTransactions) {
             if (sub != null)
                 try {
                     sub.rollback(globalTxId);
                 } catch (QueueTransactionClosedException ignored) {
                 }
         }
-        clearSubscriberTransactions();
+        subscriberTransactions = null;
     }
 
     protected long commit() throws Exception {
@@ -174,7 +135,7 @@ public class TopicTransaction {
     private long noParentTxCommit() throws Exception {
         long delay = 0;
         List<TopicSubscriberTransaction> durPersSubs = new ArrayList<>(subscriberTransactions.length);
-        for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+        for (TopicSubscriberTransaction sub : subscriberTransactions) {
             if (sub != null) {
                 TopicSubscription subscription = sub.getTopicSubscription();
                 if (subscription.isRemote() || !subscription.isDurable() || !sub.isPersistentMessageIncluded()) {
@@ -234,7 +195,7 @@ public class TopicTransaction {
             }
         }
 
-        clearSubscriberTransactions();
+        subscriberTransactions = null;
         return delay;
     }
 
@@ -242,7 +203,7 @@ public class TopicTransaction {
         boolean wasReferencable = parentTx.isReferencable();
         parentTx.setReferencable(true);
         long delay = 0;
-        for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+        for (TopicSubscriberTransaction sub : subscriberTransactions) {
             if (sub != null) {
                 try {
                     sub.getTransaction().setCompositeStoreTransaction(parentTx);
@@ -261,7 +222,7 @@ public class TopicTransaction {
         final DelayCollector delayCollector = new DelayCollector(callback);
         if (subscriberTransactions != null) {
             final List<TopicSubscriberTransaction> durPersSubs = new ArrayList<>(subscriberTransactions.length);
-            for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+            for (TopicSubscriberTransaction sub : subscriberTransactions) {
                 if (sub != null) {
                     TopicSubscription subscription = sub.getTopicSubscription();
                     if (subscription.isRemote() || !subscription.isDurable() || !sub.isPersistentMessageIncluded()) {
@@ -335,7 +296,7 @@ public class TopicTransaction {
                     compositeTx.commitTransaction(cb);
                 }
             }
-            clearSubscriberTransactions();
+            subscriberTransactions = null;
         }
         delayCollector.setBlocked(false);
     }
@@ -344,7 +305,7 @@ public class TopicTransaction {
         if (subscriberTransactions == null)
             return;
         List<TopicSubscriberTransaction> durPersSubs = new ArrayList<>(subscriberTransactions.length);
-        for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+        for (TopicSubscriberTransaction sub : subscriberTransactions) {
             if (sub != null) {
                 TopicSubscription subscription = sub.getTopicSubscription();
                 if (subscription.isRemote() || !subscription.isDurable() || !sub.isPersistentMessageIncluded()) {
@@ -386,14 +347,14 @@ public class TopicTransaction {
                 }
             }
         }
-        clearSubscriberTransactions();
+        subscriberTransactions = null;
     }
 
     protected void rollback(AsyncCompletionCallback callback) {
         final RollbackJoin join = new RollbackJoin(callback);
         if (subscriberTransactions != null) {
             final List<TopicSubscriberTransaction> durPersSubs = new ArrayList<>(subscriberTransactions.length);
-            for (TopicSubscriberTransaction sub : allSubscriberTransactions()) {
+            for (TopicSubscriberTransaction sub : subscriberTransactions) {
                 if (sub != null) {
                     TopicSubscription subscription = sub.getTopicSubscription();
                     if (subscription.isRemote() || !subscription.isDurable() || !sub.isPersistentMessageIncluded()) {
@@ -437,7 +398,7 @@ public class TopicTransaction {
                     });
                 }
             }
-            clearSubscriberTransactions();
+            subscriberTransactions = null;
         }
         join.setBlocked(false);
     }
