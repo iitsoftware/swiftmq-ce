@@ -171,6 +171,63 @@ public class TopicAnnounceSender
         transaction.commit();
     }
 
+    /**
+     * Returns the RemoteTopicManager of a destination, creating it if absent, and attaches a QueueSender
+     * to the outbound queue of the route if it has none yet. This is the only place where announce senders
+     * are created. A RemoteTopicManager may exist without sender if the version note of the remote router
+     * arrived before the route was added, or after a connector toggle where only deactivate/activate run.
+     *
+     * @param destination remote router name
+     * @param route       route to the destination or null if there is none (then the rtm stays without sender
+     *                    and buffers until a later call finds the route)
+     * @param po          pipeline object in process (for trace/log output)
+     * @return the RemoteTopicManager or null if it turned invalid while processing its buffer and was removed
+     */
+    private RemoteTopicManager ensureRtm(String destination, Route route, POObject po) {
+        RemoteTopicManager rtm = rtmList.get(destination);
+        if (rtm == null) {
+            rtm = new RemoteTopicManager(destination, null);
+            rtmList.put(destination, rtm);
+        }
+        if (rtm.getSender() == null) {
+            if (route == null) {
+                if (ctx.traceSpace.enabled)
+                    ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", no route to " + destination + ", RTM without sender");
+                return rtm;
+            }
+            try {
+                rtm.setSender(ctx.queueManager.createQueueSender(route.getOutboundQueueName(), null));
+            } catch (Exception e) {
+                if (ctx.traceSpace.enabled)
+                    ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", Exception: " + e);
+                ctx.logSwiftlet.logWarning(ctx.topicManager.getName(), this + "/" + po + ", unable to create announce sender for router '" + destination + "': " + e);
+                return rtm;
+            }
+            rtm.processBuffer();
+            if (!rtm.isValid()) {
+                closeInvalid(destination, rtm, po);
+                rtmList.remove(destination);
+                return null;
+            }
+        }
+        return rtm;
+    }
+
+    private Route getRoute(String destination) {
+        return ctx.routingSwiftlet != null ? ctx.routingSwiftlet.getRoute(destination) : null;
+    }
+
+    /**
+     * Closes an invalid RemoteTopicManager. The caller removes it from rtmList. It is recreated with a new
+     * sender on the next activation of the route.
+     */
+    private void closeInvalid(String destination, RemoteTopicManager rtm, POObject po) {
+        if (ctx.traceSpace.enabled)
+            ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
+        ctx.logSwiftlet.logWarning(ctx.topicManager.getName(), this + "/" + po + ", announce to router '" + destination + "' failed, closing and removing its remote topic manager");
+        rtm.close();
+    }
+
     private Versioned toVersioned(VersionedDumpable vd) throws Exception {
         dos.rewind();
         dos.writeInt(vd.getDumpable().getDumpId());
@@ -181,65 +238,47 @@ public class TopicAnnounceSender
     // --> Visitor methods
     public void visit(POVersionNoteToSend po) {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po);
-        RemoteTopicManager rtm = rtmList.get(po.getDestination());
-        if (rtm != null) {
-            try {
-                VersionNotification vn = new VersionNotification(SwiftletManager.getInstance().getRouterName(), TopicInfoFactory.getSupportedVersions());
-                send(po.getDestination(), rtm.getSender(), vn);
-            } catch (Exception e) {
-                if (ctx.traceSpace.enabled)
-                    ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", Exception: " + e);
-            }
+        RemoteTopicManager rtm = ensureRtm(po.getDestination(), getRoute(po.getDestination()), po);
+        if (rtm == null || rtm.getSender() == null) {
+            if (ctx.traceSpace.enabled)
+                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", no sender, version note not sent");
+            return;
+        }
+        try {
+            VersionNotification vn = new VersionNotification(SwiftletManager.getInstance().getRouterName(), TopicInfoFactory.getSupportedVersions());
+            send(po.getDestination(), rtm.getSender(), vn);
+        } catch (Exception e) {
+            if (ctx.traceSpace.enabled)
+                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", Exception: " + e);
+            ctx.logSwiftlet.logWarning(ctx.topicManager.getName(), this + "/" + po + ", unable to send version note to router '" + po.getDestination() + "': " + e);
         }
     }
 
     public void visit(POVersionNoteReceived po) {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po);
-        RemoteTopicManager rtm = rtmList.get(po.getVersionNotification().getIdentifier());
-        if (rtm == null) {
-            rtm = new RemoteTopicManager(po.getVersionNotification().getIdentifier(), null);
-            rtmList.put(po.getVersionNotification().getIdentifier(), rtm);
-        }
+        String destination = po.getVersionNotification().getIdentifier();
+        RemoteTopicManager rtm = ensureRtm(destination, getRoute(destination), po);
+        if (rtm == null)
+            return;
         rtm.setListener(po.getVersionNotification().getAcceptedVersions(), rtm);
         if (rtm.getSender() != null)
             rtm.processBuffer();
         if (!rtm.isValid()) {
             if (ctx.traceSpace.enabled)
                 ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM invalid after processBuffer, removing!");
-            rtm.close();
-            rtmList.remove(po.getVersionNotification().getIdentifier());
+            closeInvalid(destination, rtm, po);
+            rtmList.remove(destination);
         }
     }
 
     public void visit(PODestinationAdded po) {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po);
-        RemoteTopicManager rtm = rtmList.get(po.getRoute().getDestination());
-        if (rtm == null) {
-            try {
-                QueueSender sender = ctx.queueManager.createQueueSender(po.getRoute().getOutboundQueueName(), null);
-                rtmList.put(po.getRoute().getDestination(), new RemoteTopicManager(po.getRoute().getDestination(), sender));
-            } catch (Exception e) {
-                if (ctx.traceSpace.enabled)
-                    ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", Exception: " + e);
-            }
-        } else {
-            if (rtm.getSender() == null) {
-                try {
-                    QueueSender sender = ctx.queueManager.createQueueSender(po.getRoute().getOutboundQueueName(), null);
-                    rtm.setSender(sender);
-                    rtm.processBuffer();
-                    if (!rtm.isValid()) {
-                        if (ctx.traceSpace.enabled)
-                            ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                        rtm.close();
-                        rtmList.remove(po.getRoute().getDestination());
-                    }
-                } catch (Exception e) {
-                    if (ctx.traceSpace.enabled)
-                        ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", Exception: " + e);
-                }
-            }
+        if (po.getRoute() == null) {
+            if (ctx.traceSpace.enabled)
+                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", no route, ignored");
+            return;
         }
+        ensureRtm(po.getRoute().getDestination(), po.getRoute(), po);
     }
 
     public void visit(PODestinationRemoved po) {
@@ -253,40 +292,37 @@ public class TopicAnnounceSender
 
     public void visit(PODestinationActivated po) {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/ " + po);
-        RemoteTopicManager rtm = rtmList.get(po.getDestination());
-        if (rtm != null) {
-            try {
-                for (Iterator iter = announceSubs.entrySet().iterator(); iter.hasNext(); ) {
-                    AnnounceSubscription as = (AnnounceSubscription) ((Map.Entry) iter.next()).getValue();
-                    if (announceFilters.isAnnounceEnabled(po.getDestination(), as.topicName)) {
-                        // Send create info
-                        VersionedDumpable vd = TopicInfoFactory.createTopicInfo(po.getDestination(), SwiftletManager.getInstance().getRouterName(), as.topicName, ctx.topicManager.tokenizeTopicName(as.topicName), true);
-                        rtm.process(toVersioned(vd));
-                        // Evtl. send subscription info
-                        if (as.cnt > 0) {
-                            vd = TopicInfoFactory.createTopicInfo(po.getDestination(), SwiftletManager.getInstance().getRouterName(), as.topicName, ctx.topicManager.tokenizeTopicName(as.topicName), as.cnt);
-                            rtm.process(vd);
-                        }
-                        if (!rtm.isValid()) {
-                            if (ctx.traceSpace.enabled)
-                                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                            rtm.close();
-                            rtmList.remove(po.getDestination());
-                        }
+        // Recovers an rtm without sender (connector toggle) or a missing one (removed as invalid before)
+        RemoteTopicManager rtm = ensureRtm(po.getDestination(), getRoute(po.getDestination()), po);
+        if (rtm == null)
+            return;
+        try {
+            for (Iterator iter = announceSubs.entrySet().iterator(); iter.hasNext(); ) {
+                AnnounceSubscription as = (AnnounceSubscription) ((Map.Entry) iter.next()).getValue();
+                if (announceFilters.isAnnounceEnabled(po.getDestination(), as.topicName)) {
+                    // Send create info
+                    VersionedDumpable vd = TopicInfoFactory.createTopicInfo(po.getDestination(), SwiftletManager.getInstance().getRouterName(), as.topicName, ctx.topicManager.tokenizeTopicName(as.topicName), true);
+                    rtm.process(toVersioned(vd));
+                    // Evtl. send subscription info
+                    if (as.cnt > 0) {
+                        vd = TopicInfoFactory.createTopicInfo(po.getDestination(), SwiftletManager.getInstance().getRouterName(), as.topicName, ctx.topicManager.tokenizeTopicName(as.topicName), as.cnt);
+                        rtm.process(vd);
+                    }
+                    if (!rtm.isValid()) {
+                        closeInvalid(po.getDestination(), rtm, po);
+                        rtmList.remove(po.getDestination());
+                        return;
                     }
                 }
-            } catch (Exception e) {
-                if (ctx.traceSpace.enabled)
-                    ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", exception: " + e);
-                if (!rtm.isValid()) {
-                    if (ctx.traceSpace.enabled)
-                        ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                    rtm.close();
-                    rtmList.remove(po.getDestination());
-                }
             }
-        } else if (ctx.traceSpace.enabled)
-            ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", no rtm object found!");
+        } catch (Exception e) {
+            if (ctx.traceSpace.enabled)
+                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", exception: " + e);
+            if (!rtm.isValid()) {
+                closeInvalid(po.getDestination(), rtm, po);
+                rtmList.remove(po.getDestination());
+            }
+        }
     }
 
     public void visit(PODestinationDeactivated po) {
@@ -311,18 +347,14 @@ public class TopicAnnounceSender
                     try {
                         rtm.process(vd);
                         if (!rtm.isValid()) {
-                            if (ctx.traceSpace.enabled)
-                                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                            rtm.close();
+                            closeInvalid(dest, rtm, po);
                             iter.remove();
                         }
                     } catch (Exception e) {
                         if (ctx.traceSpace.enabled)
                             ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", exception: " + e);
                         if (!rtm.isValid()) {
-                            if (ctx.traceSpace.enabled)
-                                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                            rtm.close();
+                            closeInvalid(dest, rtm, po);
                             iter.remove();
                         }
                     }
@@ -348,18 +380,14 @@ public class TopicAnnounceSender
                         try {
                             rtm.process(vd);
                             if (!rtm.isValid()) {
-                                if (ctx.traceSpace.enabled)
-                                    ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                                rtm.close();
+                                closeInvalid(dest, rtm, po);
                                 iter.remove();
                             }
                         } catch (Exception e) {
                             if (ctx.traceSpace.enabled)
                                 ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", exception: " + e);
                             if (!rtm.isValid()) {
-                                if (ctx.traceSpace.enabled)
-                                    ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                                rtm.close();
+                                closeInvalid(dest, rtm, po);
                                 iter.remove();
                             }
                         }
@@ -385,18 +413,14 @@ public class TopicAnnounceSender
                     try {
                         rtm.process(vd);
                         if (!rtm.isValid()) {
-                            if (ctx.traceSpace.enabled)
-                                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                            rtm.close();
+                            closeInvalid(dest, rtm, po);
                             iter.remove();
                         }
                     } catch (Exception e) {
                         if (ctx.traceSpace.enabled)
                             ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", exception: " + e);
                         if (!rtm.isValid()) {
-                            if (ctx.traceSpace.enabled)
-                                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                            rtm.close();
+                            closeInvalid(dest, rtm, po);
                             iter.remove();
                         }
                     }
@@ -422,18 +446,14 @@ public class TopicAnnounceSender
                         try {
                             rtm.process(vd);
                             if (!rtm.isValid()) {
-                                if (ctx.traceSpace.enabled)
-                                    ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                                rtm.close();
+                                closeInvalid(dest, rtm, po);
                                 iter.remove();
                             }
                         } catch (Exception e) {
                             if (ctx.traceSpace.enabled)
                                 ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", exception: " + e);
                             if (!rtm.isValid()) {
-                                if (ctx.traceSpace.enabled)
-                                    ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                                rtm.close();
+                                closeInvalid(dest, rtm, po);
                                 iter.remove();
                             }
                         }
@@ -455,18 +475,14 @@ public class TopicAnnounceSender
                     try {
                         rtm.process(vd);
                         if (!rtm.isValid()) {
-                            if (ctx.traceSpace.enabled)
-                                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                            rtm.close();
+                            closeInvalid(remoteTI.getRouterName(), rtm, po);
                             rtmList.remove(remoteTI.getRouterName());
                         }
                     } catch (Exception e) {
                         if (ctx.traceSpace.enabled)
                             ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", exception: " + e);
                         if (!rtm.isValid()) {
-                            if (ctx.traceSpace.enabled)
-                                ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/" + po + ", RTM object invalid, close!");
-                            rtm.close();
+                            closeInvalid(remoteTI.getRouterName(), rtm, po);
                             rtmList.remove(remoteTI.getRouterName());
                         }
                     }
@@ -544,8 +560,10 @@ public class TopicAnnounceSender
         }
 
         public void close() {
-            if (ctx.traceSpace.enabled) ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/created");
+            if (ctx.traceSpace.enabled) ctx.traceSpace.trace(ctx.topicManager.getName(), this + "/close");
             valid.set(false);
+            if (sender == null)
+                return;
             try {
                 sender.close();
             } catch (Exception ignored) {
