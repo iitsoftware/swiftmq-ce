@@ -23,6 +23,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.BitSet;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -32,18 +34,20 @@ import static org.mockito.Mockito.*;
 class BrokerSubscriberIdTest {
     TopicManagerContext ctx;
     BitSet ids;
+    ReentrantLock lock;
 
     @BeforeEach
     void setUp() {
         ctx = new TopicManagerContext();
         ctx.logSwiftlet = mock(LogSwiftlet.class);
         ids = new BitSet();
+        lock = new ReentrantLock();
     }
 
     @Test
     void allocatesLowestFreeIdWithSubscriptionHold() {
-        BrokerSubscriberId a = BrokerSubscriberId.allocate(ctx, ids);
-        BrokerSubscriberId b = BrokerSubscriberId.allocate(ctx, ids);
+        BrokerSubscriberId a = BrokerSubscriberId.allocate(ctx, ids, lock);
+        BrokerSubscriberId b = BrokerSubscriberId.allocate(ctx, ids, lock);
         assertEquals(0, a.getValue());
         assertEquals(1, b.getValue());
         assertEquals(1, a.getRefCount());
@@ -52,12 +56,12 @@ class BrokerSubscriberIdTest {
 
         a.release();
         assertFalse(ids.get(0));
-        assertEquals(0, BrokerSubscriberId.allocate(ctx, ids).getValue(), "freed id is the lowest free one");
+        assertEquals(0, BrokerSubscriberId.allocate(ctx, ids, lock).getValue(), "freed id is the lowest free one");
     }
 
     @Test
     void bitIsClearedOnlyWhenCountReachesZero() {
-        BrokerSubscriberId id = BrokerSubscriberId.allocate(ctx, ids);
+        BrokerSubscriberId id = BrokerSubscriberId.allocate(ctx, ids, lock);
         id.acquire();
         id.acquire();
         assertEquals(3, id.getRefCount());
@@ -75,9 +79,9 @@ class BrokerSubscriberIdTest {
 
     @Test
     void overReleaseDoesNotClearReallocatedBit() {
-        BrokerSubscriberId old = BrokerSubscriberId.allocate(ctx, ids);
+        BrokerSubscriberId old = BrokerSubscriberId.allocate(ctx, ids, lock);
         old.release();
-        BrokerSubscriberId reused = BrokerSubscriberId.allocate(ctx, ids);
+        BrokerSubscriberId reused = BrokerSubscriberId.allocate(ctx, ids, lock);
         assertEquals(old.getValue(), reused.getValue());
 
         old.release();
@@ -89,7 +93,7 @@ class BrokerSubscriberIdTest {
 
     @Test
     void acquireOnReleasedIdIsRejected() {
-        BrokerSubscriberId id = BrokerSubscriberId.allocate(ctx, ids);
+        BrokerSubscriberId id = BrokerSubscriberId.allocate(ctx, ids, lock);
         id.release();
         id.acquire();
         assertEquals(0, id.getRefCount());
@@ -99,7 +103,7 @@ class BrokerSubscriberIdTest {
 
     @Test
     void overReleaseWithoutLogSwiftletIsGuarded() {
-        BrokerSubscriberId id = BrokerSubscriberId.allocate(new TopicManagerContext(), ids);
+        BrokerSubscriberId id = BrokerSubscriberId.allocate(new TopicManagerContext(), ids, lock);
         id.release();
         id.release();
         assertEquals(0, id.getRefCount());
@@ -108,7 +112,7 @@ class BrokerSubscriberIdTest {
 
     @Test
     void concurrentAcquireReleaseKeepsCount() throws Exception {
-        BrokerSubscriberId id = BrokerSubscriberId.allocate(ctx, ids);
+        BrokerSubscriberId id = BrokerSubscriberId.allocate(ctx, ids, lock);
         int threads = 4;
         int rounds = 10000;
         CountDownLatch start = new CountDownLatch(1);
@@ -122,7 +126,7 @@ class BrokerSubscriberIdTest {
                 }
                 for (int i = 0; i < rounds; i++) {
                     id.acquire();
-                    BrokerSubscriberId other = BrokerSubscriberId.allocate(ctx, ids);
+                    BrokerSubscriberId other = BrokerSubscriberId.allocate(ctx, ids, lock);
                     assertNotEquals(id.getValue(), other.getValue());
                     other.release();
                     id.release();
@@ -137,5 +141,24 @@ class BrokerSubscriberIdTest {
         assertTrue(ids.get(id.getValue()));
         assertEquals(1, ids.cardinality());
         verifyNoInteractions(ctx.logSwiftlet);
+    }
+
+    // Logging is foreign code: it must run with the id lock released
+    @Test
+    void overReleaseLogsWithLockNotHeld() {
+        AtomicInteger logged = new AtomicInteger();
+        doAnswer(inv -> {
+            assertFalse(lock.isLocked(), "id lock must not be held while logging");
+            logged.incrementAndGet();
+            return null;
+        }).when(ctx.logSwiftlet).logError(anyString(), anyString());
+        BrokerSubscriberId id = BrokerSubscriberId.allocate(ctx, ids, lock);
+        id.release();
+        id.release();
+        id.acquire();
+        assertEquals(2, logged.get());
+        assertEquals(0, id.getRefCount());
+        assertFalse(ids.get(id.getValue()));
+        assertFalse(lock.isLocked());
     }
 }

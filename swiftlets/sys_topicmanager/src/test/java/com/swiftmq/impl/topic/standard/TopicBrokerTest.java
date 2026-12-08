@@ -30,8 +30,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -361,5 +364,31 @@ class TopicBrokerTest {
 
         announce(OTHER_ROUTER, 1);
         assertEquals(idA, remoteSubscription(OTHER_ROUTER).getBrokerSubscriberId(), "A's id is the next allocated");
+    }
+
+    // The id lock is independent of the broker lock: ids are released and acquired from threads
+    // that do not hold the broker lock (TopicTransaction.unlockQueues, async callbacks)
+    @Test
+    void idReleaseAndAcquireDoNotNeedBrokerLock() {
+        announce(ROUTER, 1);
+        BrokerSubscriberId id = remoteSubscription(ROUTER).getBrokerSubscriberIdHandle();
+        assertNotSame(broker.lock, broker.brokerSubscriberIdLock);
+        broker.lock.lock();
+        try {
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                CompletableFuture.runAsync(() -> {
+                    id.acquire();
+                    id.release();
+                    BrokerSubscriberId other = BrokerSubscriberId.allocate(broker.ctx, broker.brokerSubscriberIds, broker.brokerSubscriberIdLock);
+                    other.release();
+                }).get(5, TimeUnit.SECONDS);
+            });
+        } finally {
+            broker.lock.unlock();
+        }
+        assertEquals(1, id.getRefCount());
+        assertTrue(reserved(id.getValue()));
+        assertEquals(1, reservedIds());
+        assertFalse(broker.brokerSubscriberIdLock.isLocked());
     }
 }

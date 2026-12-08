@@ -55,6 +55,10 @@ public class TopicBroker extends AbstractQueue {
     String[] rootTokenized = null;
     ExpandableList<TopicTransaction> transactions = new ExpandableList<>();
     BitSet brokerSubscriberIds = null;
+    // Leaf lock guarding brokerSubscriberIds and the ids' reference counts; separate from lock
+    // because ids are also released without the broker lock (e.g. TopicTransaction.unlockQueues,
+    // async completion callbacks), so no lock order with the broker lock is needed
+    final ReentrantLock brokerSubscriberIdLock = new ReentrantLock();
     DataByteArrayOutputStream dbos = null;
     DataByteArrayInputStream dbis = null;
     SlowSubscriberCondition slowSubscriberCondition = null;
@@ -76,7 +80,7 @@ public class TopicBroker extends AbstractQueue {
 
     // Lowest free id, held once by the subscription it is allocated for
     private BrokerSubscriberId allocateBrokerSubscriberId() {
-        return BrokerSubscriberId.allocate(ctx, brokerSubscriberIds);
+        return BrokerSubscriberId.allocate(ctx, brokerSubscriberIds, brokerSubscriberIdLock);
     }
 
     private void lockAndWaitAsyncFinished() {

@@ -29,6 +29,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.BitSet;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -38,6 +39,7 @@ import static org.mockito.Mockito.*;
 class TopicTransactionTest {
     TopicManagerContext ctx;
     BitSet ids;
+    ReentrantLock lock;
     TopicTransaction transaction;
     TopicSubscription remoteSub;
     TopicSubscription durableSub;
@@ -50,6 +52,7 @@ class TopicTransactionTest {
     void setUp() {
         ctx = new TopicManagerContext();
         ids = new BitSet();
+        lock = new ReentrantLock();
         transaction = new TopicTransaction(ctx);
         remoteSub = subscription(true);
         durableSub = subscription(false);
@@ -57,7 +60,7 @@ class TopicTransactionTest {
 
     // A subscription holding a freshly allocated id (refCount 1 = the subscription's hold)
     private TopicSubscription subscription(boolean remote) {
-        BrokerSubscriberId id = BrokerSubscriberId.allocate(ctx, ids);
+        BrokerSubscriberId id = BrokerSubscriberId.allocate(ctx, ids, lock);
         TopicSubscription sub = mock(TopicSubscription.class);
         when(sub.getBrokerSubscriberIdHandle()).thenReturn(id);
         when(sub.getBrokerSubscriberId()).thenReturn(id.getValue());
@@ -157,7 +160,7 @@ class TopicTransactionTest {
         removeSubscription(durableSub);
         assertTrue(reserved(remoteSub), "open transaction keeps the id reserved");
         assertTrue(reserved(durableSub), "open transaction keeps the id reserved");
-        BrokerSubscriberId next = BrokerSubscriberId.allocate(ctx, ids);
+        BrokerSubscriberId next = BrokerSubscriberId.allocate(ctx, ids, lock);
         assertNotEquals(remoteSub.getBrokerSubscriberId(), next.getValue());
         assertNotEquals(durableSub.getBrokerSubscriberId(), next.getValue());
 
