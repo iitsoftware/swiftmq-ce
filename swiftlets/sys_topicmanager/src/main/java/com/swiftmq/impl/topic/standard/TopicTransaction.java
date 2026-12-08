@@ -56,7 +56,7 @@ public class TopicTransaction {
                 if (sub != null)
                     sub.getTransaction().unlockQueue(false);   // it is never called async
             }
-            subscriberTransactions = null;
+            clearSubscriberTransactions();
         }
     }
 
@@ -75,7 +75,44 @@ public class TopicTransaction {
                 System.arraycopy(subscriberTransactions, 0, ns, 0, subscriberTransactions.length);
             subscriberTransactions = ns;
         }
+        TopicSubscriberTransaction previous = subscriberTransactions[brokerSubscriberId];
+        if (previous != topicSubscriberTransaction) {
+            // Each filled slot holds a reference on its subscription's id; acquire before release
+            if (topicSubscriberTransaction != null)
+                acquireBrokerSubscriberId(topicSubscriberTransaction);
+            if (previous != null)
+                releaseBrokerSubscriberId(previous);
+        }
         subscriberTransactions[brokerSubscriberId] = topicSubscriberTransaction;
+    }
+
+    private static BrokerSubscriberId brokerSubscriberIdOf(TopicSubscriberTransaction sub) {
+        TopicSubscription subscription = sub.getTopicSubscription();
+        return subscription != null ? subscription.getBrokerSubscriberIdHandle() : null;
+    }
+
+    private static void acquireBrokerSubscriberId(TopicSubscriberTransaction sub) {
+        BrokerSubscriberId id = brokerSubscriberIdOf(sub);
+        if (id != null)
+            id.acquire();
+    }
+
+    private static void releaseBrokerSubscriberId(TopicSubscriberTransaction sub) {
+        BrokerSubscriberId id = brokerSubscriberIdOf(sub);
+        if (id != null)
+            id.release();
+    }
+
+    // Closes the slot array: releases the id references held by all filled slots
+    private void clearSubscriberTransactions() {
+        TopicSubscriberTransaction[] slots = subscriberTransactions;
+        subscriberTransactions = null;
+        if (slots != null) {
+            for (TopicSubscriberTransaction sub : slots) {
+                if (sub != null)
+                    releaseBrokerSubscriberId(sub);
+            }
+        }
     }
 
     protected TopicSubscriberTransaction getTopicSubscriberTransaction(int brokerSubscriberId) {
@@ -109,7 +146,7 @@ public class TopicTransaction {
                 }
             }
         }
-        subscriberTransactions = null;
+        clearSubscriberTransactions();
         return delay;
     }
 
@@ -123,7 +160,7 @@ public class TopicTransaction {
                 } catch (QueueTransactionClosedException ignored) {
                 }
         }
-        subscriberTransactions = null;
+        clearSubscriberTransactions();
     }
 
     protected long commit() throws Exception {
@@ -195,7 +232,7 @@ public class TopicTransaction {
             }
         }
 
-        subscriberTransactions = null;
+        clearSubscriberTransactions();
         return delay;
     }
 
@@ -296,7 +333,7 @@ public class TopicTransaction {
                     compositeTx.commitTransaction(cb);
                 }
             }
-            subscriberTransactions = null;
+            clearSubscriberTransactions();
         }
         delayCollector.setBlocked(false);
     }
@@ -347,7 +384,7 @@ public class TopicTransaction {
                 }
             }
         }
-        subscriberTransactions = null;
+        clearSubscriberTransactions();
     }
 
     protected void rollback(AsyncCompletionCallback callback) {
@@ -398,7 +435,7 @@ public class TopicTransaction {
                     });
                 }
             }
-            subscriberTransactions = null;
+            clearSubscriberTransactions();
         }
         join.setBlocked(false);
     }

@@ -18,8 +18,12 @@
 package com.swiftmq.impl.topic.standard;
 
 import com.swiftmq.impl.topic.standard.announce.TopicInfoFactory;
+import com.swiftmq.jms.MessageImpl;
+import com.swiftmq.jms.TopicImpl;
 import com.swiftmq.swiftlet.Swiftlet;
 import com.swiftmq.swiftlet.SwiftletManager;
+import com.swiftmq.swiftlet.queue.QueuePushTransaction;
+import com.swiftmq.swiftlet.queue.QueueSender;
 import com.swiftmq.swiftlet.trace.TraceSpace;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,11 +34,15 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
 
 class TopicBrokerTest {
     static final String ROOT = "testtopic";
     static final String ROUTER = "router2";
     static final String OTHER_ROUTER = "router3";
+
+    static TopicManagerImpl topicManager;
 
     TopicBroker broker;
 
@@ -54,7 +62,7 @@ class TopicBrokerTest {
             table = new HashMap<>();
             tableField.set(sm, table);
         }
-        TopicManagerImpl topicManager = new TopicManagerImpl();
+        topicManager = new TopicManagerImpl();
         Field kernelField = Swiftlet.class.getDeclaredField("kernel");
         kernelField.setAccessible(true);
         kernelField.set(topicManager, true);
@@ -74,6 +82,7 @@ class TopicBrokerTest {
             protected void closeSpaceResources() {
             }
         };
+        ctx.topicManager = topicManager;
         broker = new TopicBroker(ctx, ROOT);
         broker.addTopic(ROOT, new String[]{ROOT});
     }
@@ -171,5 +180,186 @@ class TopicBrokerTest {
         broker.removeStaticSubscription(ROUTER);
         assertNull(remoteSubscription(ROUTER));
         assertFalse(broker.subscriptions.containsKey(ROOT), "empty node is removed");
+    }
+
+    // ---- broker subscriber id lifetime (SWIF-377) ----
+
+    private int reservedIds() {
+        return broker.brokerSubscriberIds.cardinality();
+    }
+
+    private boolean reserved(int id) {
+        return broker.brokerSubscriberIds.get(id);
+    }
+
+    private TopicSubscription localSubscription(String queueName) {
+        TopicSubscription sub = new TopicSubscription(-1, ROOT, new String[]{ROOT}, false, null, null, queueName);
+        sub.setBroker(broker);
+        return sub;
+    }
+
+    // Subscriber transactions go into mocked push transactions instead of a queue
+    private static void attachSender(TopicSubscription sub) throws Exception {
+        QueueSender sender = mock(QueueSender.class);
+        when(sender.createTransaction()).thenAnswer(inv -> mock(QueuePushTransaction.class));
+        sub.queueSender = sender;
+    }
+
+    private static MessageImpl message() throws Exception {
+        MessageImpl msg = new MessageImpl();
+        msg.setJMSDestination(new TopicImpl(ROOT));
+        msg.setDestQueue(ROOT);
+        return msg;
+    }
+
+    @Test
+    void remoteSubscriptionChurnReleasesIds() {
+        int baseline = reservedIds();
+        for (int i = 0; i < 10000; i++) {
+            announce(ROUTER, 1);
+            assertEquals(baseline + 1, reservedIds());
+            announce(ROUTER, 0);
+        }
+        assertEquals(baseline, reservedIds());
+        assertEquals(0, broker.brokerSubscriberIds.nextClearBit(0));
+    }
+
+    @Test
+    void routeLossReleasesNormalRemoteSubscriptionsKeepsStaticKeep() {
+        announce(ROUTER, 1);
+        int normalId = remoteSubscription(ROUTER).getBrokerSubscriberId();
+        broker.addStaticSubscription(OTHER_ROUTER, true);
+        announce(OTHER_ROUTER, 1);
+        TopicSubscription kept = remoteSubscription(OTHER_ROUTER);
+        int keptId = kept.getBrokerSubscriberId();
+        assertNotEquals(normalId, keptId);
+
+        broker.removeRemoteSubscriptions(ROUTER);
+        assertNull(remoteSubscription(ROUTER));
+        assertFalse(reserved(normalId));
+
+        broker.removeRemoteSubscriptions(OTHER_ROUTER);
+        assertSame(kept, remoteSubscription(OTHER_ROUTER));
+        assertTrue(reserved(keptId));
+        assertEquals(1, kept.getBrokerSubscriberIdHandle().getRefCount());
+        assertEquals(1, reservedIds());
+    }
+
+    @Test
+    void removeRemoteSubscriptionRemovedTwiceReleasesOnce() {
+        announce(ROUTER, 1);
+        TopicSubscription ts = remoteSubscription(ROUTER);
+        announce(ROUTER, 0);
+        announce(ROUTER, 0);
+        broker.removeRemoteSubscriptions(ROUTER);
+        assertEquals(0, ts.getBrokerSubscriberIdHandle().getRefCount());
+        assertEquals(0, reservedIds());
+    }
+
+    @Test
+    void localSubscribeUnsubscribeReleasesId() {
+        TopicSubscription a = localSubscription("qa");
+        TopicSubscription b = localSubscription("qb");
+        broker.subscribe(a);
+        broker.subscribe(b);
+        assertEquals(0, a.getBrokerSubscriberId());
+        assertEquals(1, b.getBrokerSubscriberId());
+
+        broker.unsubscribe(a);
+        assertFalse(reserved(0));
+        assertTrue(reserved(1));
+        assertEquals(0, a.getBrokerSubscriberIdHandle().getRefCount());
+
+        // Lowest free id is reused for the next subscription
+        TopicSubscription c = localSubscription("qc");
+        broker.subscribe(c);
+        assertEquals(0, c.getBrokerSubscriberId());
+        broker.unsubscribe(b);
+        broker.unsubscribe(c);
+        assertEquals(0, reservedIds());
+        assertFalse(broker.subscriptions.containsKey(ROOT));
+    }
+
+    @Test
+    void localUnsubscribeWithoutNodeReleasesId() {
+        TopicSubscription a = localSubscription("qa");
+        broker.subscribe(a);
+        broker.subscriptions.remove(ROOT);
+        broker.unsubscribe(a);
+        assertFalse(reserved(a.getBrokerSubscriberId()));
+        assertEquals(0, a.getBrokerSubscriberIdHandle().getRefCount());
+        // a second unsubscribe does not over-release
+        broker.unsubscribe(a);
+        assertEquals(0, a.getBrokerSubscriberIdHandle().getRefCount());
+    }
+
+    @Test
+    void removeStaticOnAnnouncedSubscriptionKeepsId() {
+        announce(ROUTER, 1);
+        broker.addStaticSubscription(ROUTER, true);
+        TopicSubscription ts = remoteSubscription(ROUTER);
+        int id = ts.getBrokerSubscriberId();
+
+        broker.removeStaticSubscription(ROUTER);
+        assertTrue(reserved(id), "announced subscription stays and keeps its id");
+        assertEquals(1, ts.getBrokerSubscriberIdHandle().getRefCount());
+
+        announce(ROUTER, 0);
+        assertFalse(reserved(id));
+    }
+
+    @Test
+    void removeStaticOnUnannouncedSubscriptionFreesId() {
+        broker.addStaticSubscription(ROUTER, true);
+        int id = remoteSubscription(ROUTER).getBrokerSubscriberId();
+        assertTrue(reserved(id));
+
+        broker.removeStaticSubscription(ROUTER);
+        assertFalse(reserved(id));
+        assertEquals(0, reservedIds());
+    }
+
+    // An id is never reassigned while an open transaction still holds a slot for it
+    @Test
+    void openTransactionPreventsIdReuse() throws Exception {
+        announce(ROUTER, 1);
+        TopicSubscription a = remoteSubscription(ROUTER);
+        attachSender(a);
+        int idA = a.getBrokerSubscriberId();
+
+        TopicTransaction tx = (TopicTransaction) broker.createPushTransaction();
+        broker.putMessage(tx, message());
+        TopicSubscriberTransaction txA = tx.getTopicSubscriberTransaction(idA);
+        assertNotNull(txA);
+        assertSame(a, txA.getTopicSubscription());
+
+        announce(ROUTER, 0);
+        assertNull(remoteSubscription(ROUTER));
+        assertTrue(reserved(idA), "open transaction keeps A's id reserved");
+
+        announce(ROUTER, 1);
+        TopicSubscription b = remoteSubscription(ROUTER);
+        assertNotSame(a, b);
+        attachSender(b);
+        int idB = b.getBrokerSubscriberId();
+        assertNotEquals(idA, idB);
+
+        broker.putMessage(tx, message());
+        TopicSubscriberTransaction txB = tx.getTopicSubscriberTransaction(idB);
+        assertNotNull(txB);
+        assertNotSame(txA, txB);
+        assertSame(b, txB.getTopicSubscription());
+        assertSame(txA, tx.getTopicSubscriberTransaction(idA));
+        verify(txA.getTransaction(), times(1)).putMessage(any());
+        verify(txB.getTransaction(), times(1)).putMessage(any());
+
+        broker.commit(tx);
+        verify(txA.getTransaction()).commit();
+        verify(txB.getTransaction()).commit();
+        assertFalse(reserved(idA), "commit frees A's id");
+        assertTrue(reserved(idB));
+
+        announce(OTHER_ROUTER, 1);
+        assertEquals(idA, remoteSubscription(OTHER_ROUTER).getBrokerSubscriberId(), "A's id is the next allocated");
     }
 }

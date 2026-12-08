@@ -27,11 +27,14 @@ import com.swiftmq.tools.collection.ConcurrentList;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class TopicSubscription {
     final AtomicInteger subscriberId = new AtomicInteger();
-    final AtomicInteger brokerSubscriberId = new AtomicInteger();
+    // Set once on subscribe; the subscription's own hold is released once when it leaves its PredicateNode
+    volatile BrokerSubscriberId brokerSubscriberId = null;
+    final AtomicBoolean brokerSubscriberIdReleased = new AtomicBoolean(false);
     TopicBroker broker;
     String topicName;
     String[] tokenizedName;
@@ -127,12 +130,27 @@ public class TopicSubscription {
         return (subscriberId.get());
     }
 
-    public void setBrokerSubscriberId(int brokerSubscriberId) {
-        this.brokerSubscriberId.set(brokerSubscriberId);
+    public void setBrokerSubscriberId(BrokerSubscriberId brokerSubscriberId) {
+        if (this.brokerSubscriberId != null)
+            throw new IllegalStateException("brokerSubscriberId already set: " + this.brokerSubscriberId);
+        this.brokerSubscriberId = brokerSubscriberId;
     }
 
+    // 0 when no id is set (temporary lookup objects)
     public int getBrokerSubscriberId() {
-        return (brokerSubscriberId.get());
+        BrokerSubscriberId id = brokerSubscriberId;
+        return id == null ? 0 : id.getValue();
+    }
+
+    public BrokerSubscriberId getBrokerSubscriberIdHandle() {
+        return brokerSubscriberId;
+    }
+
+    // Releases the subscription's own hold on its id; idempotent, no-op without an id
+    public void releaseBrokerSubscriberId() {
+        BrokerSubscriberId id = brokerSubscriberId;
+        if (id != null && brokerSubscriberIdReleased.compareAndSet(false, true))
+            id.release();
     }
 
     public void setBroker(TopicBroker broker) {
@@ -232,7 +250,7 @@ public class TopicSubscription {
         s.append("[TopicSubscription, subscriberId=");
         s.append(subscriberId.get());
         s.append(", brokerSubscriberId=");
-        s.append(brokerSubscriberId.get());
+        s.append(getBrokerSubscriberId());
         s.append(", topicName=");
         s.append(topicName);
         s.append(", selector=");
