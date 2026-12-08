@@ -733,7 +733,7 @@ public class TopicBroker extends AbstractQueue {
                                 if (ctx.traceSpace.enabled)
                                     ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "publishToNode, sub=" + sub + ", that seems ok...");
                                 // check if sub has already transaction
-                                TopicSubscriberTransaction subTransaction = transaction.getTopicSubscriberTransaction(sub.getBrokerSubscriberId());
+                                TopicSubscriberTransaction subTransaction = transaction.getTopicSubscriberTransaction(sub);
                                 if (subTransaction == null) {
                                     if (ctx.traceSpace.enabled)
                                         ctx.traceSpace.trace("sys$topicmanager", tracePrefix + "publishToNode, sub=" + sub + ", creating new subscriber transaction");

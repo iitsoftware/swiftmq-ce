@@ -18,31 +18,51 @@
 package com.swiftmq.impl.topic.standard;
 
 import com.swiftmq.impl.topic.standard.announce.TopicInfoFactory;
+import com.swiftmq.jms.MessageImpl;
+import com.swiftmq.jms.TopicImpl;
 import com.swiftmq.swiftlet.Swiftlet;
 import com.swiftmq.swiftlet.SwiftletManager;
+import com.swiftmq.swiftlet.queue.QueueManager;
+import com.swiftmq.swiftlet.queue.QueuePushTransaction;
+import com.swiftmq.swiftlet.queue.QueueSender;
 import com.swiftmq.swiftlet.trace.TraceSpace;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
 
 class TopicBrokerTest {
     static final String ROOT = "testtopic";
     static final String ROUTER = "router2";
     static final String OTHER_ROUTER = "router3";
 
+    static QueueManager queueManager;
+
     TopicBroker broker;
+
+    private static void activate(Swiftlet swiftlet) throws Exception {
+        Field kernelField = Swiftlet.class.getDeclaredField("kernel");
+        kernelField.setAccessible(true);
+        kernelField.set(swiftlet, true);
+        Field stateField = Swiftlet.class.getDeclaredField("state");
+        stateField.setAccessible(true);
+        stateField.set(swiftlet, Swiftlet.STATE_ACTIVE);
+    }
 
     /**
      * TopicSubscription looks up sys$topicmanager via the SwiftletManager singleton to build the
      * subscriber queue name of remote subscriptions. Register a bare TopicManagerImpl as an active
-     * kernel swiftlet so that lookup works without a running router.
+     * kernel swiftlet so that lookup works without a running router. A mocked sys$queuemanager
+     * provides the queue senders of subscriber transactions.
      */
     @BeforeAll
     @SuppressWarnings("unchecked")
@@ -56,13 +76,11 @@ class TopicBrokerTest {
             tableField.set(sm, table);
         }
         TopicManagerImpl topicManager = new TopicManagerImpl();
-        Field kernelField = Swiftlet.class.getDeclaredField("kernel");
-        kernelField.setAccessible(true);
-        kernelField.set(topicManager, true);
-        Field stateField = Swiftlet.class.getDeclaredField("state");
-        stateField.setAccessible(true);
-        stateField.set(topicManager, Swiftlet.STATE_ACTIVE);
+        activate(topicManager);
         table.put("sys$topicmanager", topicManager);
+        queueManager = mock(QueueManager.class, withSettings().defaultAnswer(CALLS_REAL_METHODS));
+        activate(queueManager);
+        table.put("sys$queuemanager", queueManager);
     }
 
     @BeforeEach
@@ -75,6 +93,7 @@ class TopicBrokerTest {
             protected void closeSpaceResources() {
             }
         };
+        ctx.topicManager = mock(TopicManagerImpl.class);
         broker = new TopicBroker(ctx, ROOT);
         broker.addTopic(ROOT, new String[]{ROOT});
     }
@@ -286,5 +305,55 @@ class TopicBrokerTest {
         broker.subscriptions.remove(ROOT);
         broker.unsubscribe(s3);
         assertEquals(0, usedIds());
+    }
+
+    private static MessageImpl localMessage() throws Exception {
+        MessageImpl msg = new MessageImpl();
+        msg.setJMSDestination(new TopicImpl(ROOT));
+        msg.setDestQueue(ROOT);
+        return msg;
+    }
+
+    // SWIF-375 follow-up: a broker subscriber id reused within an open transaction must not
+    // deliver to the removed subscription's transaction
+    @Test
+    void reusedIdInOpenTransactionGetsOwnSubscriberTransaction() throws Exception {
+        List<QueuePushTransaction> pushTransactions = new ArrayList<>();
+        QueueSender sender = mock(QueueSender.class);
+        when(sender.createTransaction()).thenAnswer(inv -> {
+            QueuePushTransaction pushTx = mock(QueuePushTransaction.class);
+            pushTransactions.add(pushTx);
+            return pushTx;
+        });
+        doReturn(sender).when(queueManager).createQueueSender(any(), any());
+
+        announce(ROUTER, 1);
+        TopicSubscription subA = remoteSubscription(ROUTER);
+        TopicTransaction transaction = (TopicTransaction) broker.createPushTransaction();
+        broker.putMessage(transaction, localMessage());
+        TopicSubscriberTransaction txA = transaction.getTopicSubscriberTransaction(subA);
+        assertNotNull(txA);
+        assertSame(subA, txA.getTopicSubscription());
+
+        announce(ROUTER, 0);
+        assertNull(remoteSubscription(ROUTER));
+        announce(OTHER_ROUTER, 1);
+        TopicSubscription subB = remoteSubscription(OTHER_ROUTER);
+        assertEquals(subA.getBrokerSubscriberId(), subB.getBrokerSubscriberId(), "id of A is reused by B");
+
+        broker.putMessage(transaction, localMessage());
+        TopicSubscriberTransaction txB = transaction.getTopicSubscriberTransaction(subB);
+        assertNotNull(txB);
+        assertNotSame(txA, txB);
+        assertSame(subB, txB.getTopicSubscription());
+        assertEquals(2, pushTransactions.size());
+        verify(pushTransactions.get(0), times(1)).putMessage(any());
+        verify(pushTransactions.get(1), times(1)).putMessage(any());
+
+        broker.commit(transaction);
+        verify(pushTransactions.get(0), times(1)).commit();
+        verify(pushTransactions.get(1), times(1)).commit();
+        assertNull(transaction.subscriberTransactions);
+        assertNull(transaction.displacedTransactions);
     }
 }
