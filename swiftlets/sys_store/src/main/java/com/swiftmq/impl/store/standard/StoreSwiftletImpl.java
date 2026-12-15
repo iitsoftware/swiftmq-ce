@@ -29,6 +29,8 @@ import com.swiftmq.impl.store.standard.processor.backup.po.ChangeGenerations;
 import com.swiftmq.impl.store.standard.processor.backup.po.ChangePath;
 import com.swiftmq.impl.store.standard.processor.backup.po.ScanSaveSets;
 import com.swiftmq.impl.store.standard.processor.backup.po.StartBackup;
+import com.swiftmq.impl.store.standard.processor.check.CheckProcessor;
+import com.swiftmq.impl.store.standard.processor.check.po.StartCheck;
 import com.swiftmq.impl.store.standard.processor.scan.ScanProcessor;
 import com.swiftmq.impl.store.standard.processor.scan.po.StartScan;
 import com.swiftmq.impl.store.standard.processor.shrink.ShrinkProcessor;
@@ -350,6 +352,24 @@ public class StoreSwiftletImpl extends StoreSwiftlet {
             Command scanCommand = new Command("scan", "scan", "Scan page.db", true, scanExecutor, true, false);
             commandRegistry.addCommand(scanCommand);
 
+            ctx.checkProcessor = new CheckProcessor(ctx);
+            CommandExecutor checkExecutor = (context, entity, cmd) -> {
+                if (cmd.length != 1)
+                    return new String[]{TreeCommands.ERROR, "Invalid command, please try 'check'"};
+                Semaphore sem = new Semaphore();
+                StartCheck po = new StartCheck(sem);
+                ctx.checkProcessor.enqueue(po);
+                sem.waitHere();
+                String[] result = null;
+                if (po.isSuccess())
+                    result = new String[]{TreeCommands.INFO, "Store check initiated."};
+                else
+                    result = new String[]{TreeCommands.ERROR, po.getException()};
+                return result;
+            };
+            Command checkCommand = new Command("check", "check", "Check a copy of page.db for consistency", true, checkExecutor, true, false);
+            commandRegistry.addCommand(checkCommand);
+
             SwiftletManager.getInstance().addSwiftletManagerListener("sys$scheduler", new SwiftletManagerAdapter() {
                 public void swiftletStarted(SwiftletManagerEvent event) {
                     ctx.schedulerSwiftlet = (SchedulerSwiftlet) SwiftletManager.getInstance().getSwiftlet("sys$scheduler");
@@ -387,6 +407,9 @@ public class StoreSwiftletImpl extends StoreSwiftlet {
             return;
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", "shutdown...");
         try {
+            // Before stopStore: a pending check must not copy page.db during the final checkpoint
+            if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", "shutdown, stopping check processor...");
+            ctx.checkProcessor.close();
             if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", "shutdown, stopping scan processor...");
             ctx.scanProcessor.close();
             if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", "shutdown, stopping shrink processor...");

@@ -212,6 +212,7 @@ public class StoreVerifier {
     private final StoreContext ctx;
     private final boolean deepCheck;
     private PrintStream progressStream = System.out;
+    private String progressLabel = "consistency check";
     long copyMargin = DEFAULT_COPY_MARGIN;
 
     private StableStore store;
@@ -241,6 +242,13 @@ public class StoreVerifier {
      */
     public void setProgressStream(PrintStream progressStream) {
         this.progressStream = progressStream;
+    }
+
+    /**
+     * @param progressLabel label of the progress lines ("+++ &lt;label&gt;: NN% ..."), default "consistency check"
+     */
+    public void setProgressLabel(String progressLabel) {
+        this.progressLabel = progressLabel;
     }
 
     /**
@@ -318,7 +326,7 @@ public class StoreVerifier {
         if (decile > lastDecile) {
             lastDecile = decile;
             if (progressStream != null)
-                progressStream.println("+++ consistency check: " + (decile * 10) + "% ...");
+                progressStream.println("+++ " + progressLabel + ": " + (decile * 10) + "% ...");
         }
     }
 

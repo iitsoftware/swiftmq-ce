@@ -24,6 +24,7 @@ import com.swiftmq.impl.store.standard.log.LogManager;
 import com.swiftmq.impl.store.standard.pagedb.PageSize;
 import com.swiftmq.impl.store.standard.pagedb.StoreConverter;
 import com.swiftmq.impl.store.standard.processor.backup.BackupProcessor;
+import com.swiftmq.impl.store.standard.processor.check.CheckProcessor;
 import com.swiftmq.impl.store.standard.processor.scan.ScanProcessor;
 import com.swiftmq.impl.store.standard.processor.shrink.ShrinkProcessor;
 import com.swiftmq.impl.store.standard.recover.RecoveryManager;
@@ -54,6 +55,7 @@ public class StoreContext {
     public BackupProcessor backupProcessor = null;
     public ShrinkProcessor shrinkProcessor = null;
     public ScanProcessor scanProcessor = null;
+    public CheckProcessor checkProcessor = null;
     public TimerSwiftlet timerSwiftlet = null;
     public SchedulerSwiftlet schedulerSwiftlet = null;
     public TraceSwiftlet traceSwiftlet = null;
@@ -71,6 +73,7 @@ public class StoreContext {
     public EntityList backupList = null;
     public EntityList filesList = null;
     public EntityList scanList = null;
+    public EntityList checkList = null;
     public SwapFileFactory swapFileFactory = null;
     public String swapPath = null;
     public ReferenceMap referenceMap = null;
@@ -93,8 +96,27 @@ public class StoreContext {
         backupList = (EntityList) config.getEntity("usage").getEntity("backup");
         filesList = (EntityList) config.getEntity("usage").getEntity("files");
         scanList = (EntityList) config.getEntity("usage").getEntity("scan");
+        checkList = (EntityList) config.getEntity("usage").getEntity("check");
         referenceMap = new ReferenceMap(this);
         PageSize.init(dbEntity);
+    }
+
+    /**
+     * Private context for offline work on a copy of page.db (online store check). It shares the Swiftlet references
+     * of the parent but none of its store state: stable store, cache manager and processors stay null and the
+     * reference map is a new one, so nothing done with it can touch the live store.
+     *
+     * @param parent context of the running store
+     */
+    public StoreContext(StoreContext parent) {
+        storeSwiftlet = parent.storeSwiftlet;
+        config = parent.config;
+        traceSwiftlet = parent.traceSwiftlet;
+        traceSpace = parent.traceSpace;
+        logSwiftlet = parent.logSwiftlet;
+        timerSwiftlet = parent.timerSwiftlet;
+        threadpoolSwiftlet = parent.threadpoolSwiftlet;
+        referenceMap = new ReferenceMap(this);
     }
 
     public StoreContext() {

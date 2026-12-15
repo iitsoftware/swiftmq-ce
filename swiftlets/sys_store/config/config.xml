@@ -193,6 +193,37 @@
                     description="Number of Messages with this size"/>
         </entitytemplate>
       </entitylist>
+      <entitylist name="check"
+                  display="Check Result"
+                  description="Result of the latest online check of a page.db copy"
+                  dynamic-properties="check-time status number-pages number-findings detail">
+        <entitytemplate name="latestcheck"
+                        display="Check"
+                        description="Check Result">
+          <property name="check-time"
+                    type="java.lang.String"
+                    display="Check Time"
+                    description="Time the check finished"/>
+          <property name="status"
+                    type="java.lang.String"
+                    display="Status"
+                    description="ok, inconsistent or failed"/>
+          <property name="number-pages"
+                    type="java.lang.Integer"
+                    display="Number Pages"
+                    default="0"
+                    description="Number of Pages checked"/>
+          <property name="number-findings"
+                    type="java.lang.Integer"
+                    display="Number Findings"
+                    default="0"
+                    description="Number of Findings (see log file)"/>
+          <property name="detail"
+                    type="java.lang.String"
+                    display="Detail"
+                    description="Summary or failure reason"/>
+        </entitytemplate>
+      </entitylist>
     </entity>
 	</configuration>
 </swiftlet>
