@@ -261,11 +261,13 @@ public class MessageQueue extends AbstractQueue {
         }
     }
 
-    private StoreWriteTransaction insertMessage(StoreWriteTransaction swt, MessageImpl message) throws Exception {
-        return insertMessage(swt, message, null);
-    }
-
-    private StoreWriteTransaction insertMessage(StoreWriteTransaction swt, MessageImpl message, List<StoreId> preparedList) throws Exception {
+    /**
+     * Inserts the message into the store transaction swt (created here if null) and into the queue. If this call
+     * created the store transaction and fails, it aborts it, as the caller never gets hold of it; a transaction
+     * passed in is aborted by the caller. A message is added to inserted as soon as it is in queueContent, so the
+     * caller can take it out again on failure (undoInserts).
+     */
+    private StoreWriteTransaction insertMessage(StoreWriteTransaction swt, MessageImpl message, List<StoreId> preparedList, List<Inserted> inserted) throws Exception {
         StoreWriteTransaction transaction = swt;
         if (!temporary && persistenceMode != AbstractQueue.AS_MESSAGE)
             overwritePersistence(message);
@@ -279,56 +281,133 @@ public class MessageQueue extends AbstractQueue {
         if (ctx.queueSpace.enabled)
             ctx.queueSpace.trace(getQueueName(), "insertMessage, StoreId: " + storeId + " Message: " + message);
 
-        // put persistent messages into the backstore
-        if (storeId.isPersistent()) {
+        try {
+            // put persistent messages into the backstore
+            if (storeId.isPersistent()) {
+                if (ctx.queueSpace.enabled)
+                    ctx.queueSpace.trace(getQueueName(), "insertMessage, StoreId: " + storeId + " Message is PERSISTENT");
+                if (transaction == null && pStore != null)
+                    transaction = pStore.createWriteTransaction();
+                StoreEntry se = new StoreEntry();
+                se.priority = storeId.getPriority();
+                se.deliveryCount = storeId.getDeliveryCount();
+                se.expirationTime = storeId.getExpirationTime();
+                se.message = message;
+                transaction.insert(se);
+                se.message = null;
+                storeId.setPersistentKey(se);
+                if (ctx.queueSpace.enabled)
+                    ctx.queueSpace.trace(getQueueName(), "insertMessage, StoreId: " + storeId + " Message added to BackStore");
+            }
+
+            // Set the key in the message (used vom Streams)
+            message.setStreamPKey(storeId);
+
+            // insert storeId into the queueContent
+            queueContent.add(storeId);
+            if (inserted != null)
+                inserted.add(new Inserted(storeId, message));
+
+            // eventually log the storeId in the preparedList and lock it (till commit)
+            if (preparedList != null) {
+                storeId.setLocked(true);
+                preparedList.add(storeId);
+            }
+
+            // Forward to WireTaps
+            forwardWireTaps(message);
+
+            // put message into the cache
+            cache.put(storeId, message);
             if (ctx.queueSpace.enabled)
-                ctx.queueSpace.trace(getQueueName(), "insertMessage, StoreId: " + storeId + " Message is PERSISTENT");
-            if (transaction == null && pStore != null)
-                transaction = pStore.createWriteTransaction();
-            StoreEntry se = new StoreEntry();
-            se.priority = storeId.getPriority();
-            se.deliveryCount = storeId.getDeliveryCount();
-            se.expirationTime = storeId.getExpirationTime();
-            se.message = message;
-            transaction.insert(se);
-            se.message = null;
-            storeId.setPersistentKey(se);
-            if (ctx.queueSpace.enabled)
-                ctx.queueSpace.trace(getQueueName(), "insertMessage, StoreId: " + storeId + " Message added to BackStore");
-        }
+                ctx.queueSpace.trace(getQueueName(), "insertMessage, StoreId: " + storeId + " Message added to Cache");
 
-        // Set the key in the message (used vom Streams)
-        message.setStreamPKey(storeId);
+            if (duplicateDetectionEnabled) {
+                String jmsMsgId = message.getJMSMessageID();
+                if (jmsMsgId != null)
+                    insertDuplicateBacklog(jmsMsgId, storeId);
+            }
 
-        // insert storeId into the queueContent
-        queueContent.add(storeId);
-
-        // eventually log the storeId in the preparedList and lock it (till commit)
-        if (preparedList != null) {
-            storeId.setLocked(true);
-            preparedList.add(storeId);
-        }
-
-        // Forward to WireTaps
-        forwardWireTaps(message);
-
-        // put message into the cache
-        cache.put(storeId, message);
-        if (ctx.queueSpace.enabled)
-            ctx.queueSpace.trace(getQueueName(), "insertMessage, StoreId: " + storeId + " Message added to Cache");
-
-        if (duplicateDetectionEnabled) {
-            String jmsMsgId = message.getJMSMessageID();
-            if (jmsMsgId != null)
-                insertDuplicateBacklog(jmsMsgId, storeId);
-        }
-
-        // update views
-        if (views != null) {
-            insertIntoViews(storeId, message);
+            // update views
+            if (views != null) {
+                insertIntoViews(storeId, message);
+            }
+        } catch (Exception e) {
+            if (swt == null)
+                abortStoreTransaction(transaction, "insertMessage", e);
+            throw e;
         }
         queueMetrics.incrementProduced();
         return transaction;
+    }
+
+    // A message insertMessage added to queueContent, recorded so a failed transaction can take it out again
+    private record Inserted(StoreId storeId, MessageImpl message) {
+    }
+
+    /**
+     * Takes messages out of the queue again whose insert is undone because their transaction failed: queueContent,
+     * views, duplicate backlog and cache. Messages already forwarded to wiretaps stay forwarded.
+     */
+    private void undoInserts(List<Inserted> inserted, String operation) {
+        for (Inserted entry : inserted) {
+            StoreId storeId = entry.storeId();
+            MessageImpl message = entry.message();
+            queueContent.remove(storeId);
+            if (views != null)
+                removeFromViews(storeId);
+            try {
+                if (duplicateDetectionEnabled) {
+                    String jmsMsgId = message.getJMSMessageID();
+                    if (jmsMsgId != null)
+                        removeFromDuplicateLog(jmsMsgId, storeId);
+                }
+                cache.remove(storeId);
+            } catch (Exception e) {
+                ctx.logSwiftlet.logError(getQueueName(), operation + ": failed to undo insert of " + storeId + ": " + e);
+            }
+        }
+        inserted.clear();
+    }
+
+    /**
+     * Puts persistent messages back into the queue whose removal from the store failed or was not committed: the
+     * store still holds them, so they must stay deliverable. The message is reloaded from the store when needed
+     * (cache.get). Non-persistent messages are not part of a store transaction and cannot be restored once
+     * removed from the cache; their removal stands. Entries still in queueContent are left as they are.
+     */
+    private void restoreRemoved(List removed, boolean locked, String operation) {
+        for (Object o : removed) {
+            StoreId storeId = (StoreId) o;
+            if (!storeId.isPersistent() || queueContent.contains(storeId))
+                continue;
+            storeId.setLocked(locked);
+            queueContent.add(storeId);
+            if (views != null) {
+                try {
+                    insertIntoViews(storeId, cache.get(storeId).getMessage());
+                } catch (Exception e) {
+                    ctx.logSwiftlet.logError(getQueueName(), operation + ": failed to restore " + storeId + " in views: " + e);
+                }
+            }
+        }
+    }
+
+    /**
+     * Aborts a store transaction this queue created itself, after a failure and before it was committed, so the
+     * store undoes it and releases its txId (a leaked txId keeps the next checkpoint from completing and blocks
+     * every later store transaction). abort() is a no-op on a transaction a failed commit already closed. Never
+     * call it for a composite transaction: that belongs to its owner. An abort failure is logged and never
+     * replaces the original exception.
+     */
+    private void abortStoreTransaction(StoreTransaction transaction, String operation, Exception cause) {
+        if (transaction == null)
+            return;
+        try {
+            transaction.abort();
+        } catch (Exception e) {
+            ctx.logSwiftlet.logError(getQueueName(), operation + ": abort of store transaction failed: " + e + ", after: " + cause);
+        }
     }
 
     private void insertIntoViews(StoreId storeId, MessageImpl message) {
@@ -345,6 +424,11 @@ public class MessageQueue extends AbstractQueue {
         return removeMessage(srt, storeId, false);
     }
 
+    /**
+     * Removes the message from the store transaction srt (created here if null) and, unless prepare, from the queue.
+     * If this call created the store transaction and fails, it aborts it, as the caller never gets hold of it; a
+     * transaction passed in is aborted by the caller.
+     */
     private StoreReadTransaction removeMessage(StoreReadTransaction srt, StoreId storeId, boolean prepare) throws Exception {
         if (ctx.queueSpace.enabled) ctx.queueSpace.trace(getQueueName(), "removeMessage, StoreId: " + storeId);
 
@@ -353,30 +437,36 @@ public class MessageQueue extends AbstractQueue {
         if (ctx.queueSpace.enabled)
             ctx.queueSpace.trace(getQueueName(), "removeMessage, StoreId: " + storeId + " Message removed from Cache");
 
-        // remove persistent messages from the backstore
-        if (storeId.isPersistent()) {
-            if (ctx.queueSpace.enabled)
-                ctx.queueSpace.trace(getQueueName(), "removeMessage, StoreId: " + storeId + " Message is PERSISTENT");
-            if (transaction == null && pStore != null)
-                transaction = pStore.createReadTransaction(true);
-            transaction.remove(((StoreEntry) storeId.getPersistentKey()).key);
-            if (ctx.queueSpace.enabled)
-                ctx.queueSpace.trace(getQueueName(), "removeMessage, StoreId: " + storeId + " Message removed from BackStore");
-        }
-
-        if (!prepare) {
-            incrementConsumeCount();
-
-            // remove storeId from the queueContent
-            queueContent.remove(storeId);
-
-            // remove message from the cache
-            cache.remove(storeId);
-
-            // update views
-            if (views != null) {
-                removeFromViews(storeId);
+        try {
+            // remove persistent messages from the backstore
+            if (storeId.isPersistent()) {
+                if (ctx.queueSpace.enabled)
+                    ctx.queueSpace.trace(getQueueName(), "removeMessage, StoreId: " + storeId + " Message is PERSISTENT");
+                if (transaction == null && pStore != null)
+                    transaction = pStore.createReadTransaction(true);
+                transaction.remove(((StoreEntry) storeId.getPersistentKey()).key);
+                if (ctx.queueSpace.enabled)
+                    ctx.queueSpace.trace(getQueueName(), "removeMessage, StoreId: " + storeId + " Message removed from BackStore");
             }
+
+            if (!prepare) {
+                incrementConsumeCount();
+
+                // remove storeId from the queueContent
+                queueContent.remove(storeId);
+
+                // remove message from the cache
+                cache.remove(storeId);
+
+                // update views
+                if (views != null) {
+                    removeFromViews(storeId);
+                }
+            }
+        } catch (Exception e) {
+            if (srt == null)
+                abortStoreTransaction(transaction, "removeMessage", e);
+            throw e;
         }
         queueLatency.addLatency(storeId.getLatency(System.currentTimeMillis()));
 
@@ -633,10 +723,11 @@ public class MessageQueue extends AbstractQueue {
             TransactionId transactionId = (TransactionId) localTxId;
             if (ctx.queueSpace.enabled)
                 ctx.queueSpace.trace(getQueueName(), "prepare: " + transactionId + ", globalTxId: " + globalTxId);
+            StoreTransaction storeTransaction = null;
+            List<Inserted> inserted = new ArrayList<>();
+            List txList = transactionId.getTxList();
             try {
-                StoreTransaction storeTransaction = null;
                 List preparedList = new ArrayList();
-                List txList = transactionId.getTxList();
                 if (txList != null && !txList.isEmpty()) {
                     if (transactionId.getTransactionType() == TransactionId.PUSH_TRANSACTION) {
                         if (maxMessages > 0 && queueContent.size() + txList.size() > maxMessages) {
@@ -650,7 +741,7 @@ public class MessageQueue extends AbstractQueue {
                                 if (ctx.queueManager.isLogDuplicates())
                                     ctx.logSwiftlet.logWarning(getQueueName(), "prepare: " + transactionId + ", duplicate message rejected: " + message);
                             } else
-                                storeTransaction = insertMessage((StoreWriteTransaction) storeTransaction, message, preparedList);
+                                storeTransaction = insertMessage((StoreWriteTransaction) storeTransaction, message, preparedList, inserted);
                         }
                         if (ctx.queueSpace.enabled)
                             ctx.queueSpace.trace(getQueueName(), "prepare: " + transactionId + " SUCCESSFUL");
@@ -661,23 +752,49 @@ public class MessageQueue extends AbstractQueue {
                         if (ctx.queueSpace.enabled)
                             ctx.queueSpace.trace(getQueueName(), "prepare: " + transactionId + " SUCCESSFUL");
                     }
-                    txList.clear();
                 }
                 beforeTransactionComplete();
                 if (storeTransaction != null)
                     storeTransaction.prepare(globalTxId);
+                // cleared once prepared: a failed prepare leaves the pulled messages in txList for the rollback
+                if (txList != null)
+                    txList.clear();
                 transactionId.setPrepared(true);
                 transactionId.setStoreTransaction(storeTransaction);
                 transactionId.setGlobalTxId(globalTxId);
                 transactionId.setPreparedList(preparedList);
             } catch (QueueException e) {
+                undoFailedPrepare(storeTransaction, inserted, e);
                 throw e;
             } catch (Exception e1) {
+                undoFailedPrepare(storeTransaction, inserted, e1);
                 throw new QueueException(e1.toString());
             }
         } finally {
             queueLock.unlock();
         }
+    }
+
+    /**
+     * prepare failed before the store transaction was prepared (or the store prepare failed and closed it): abort
+     * the local store transaction and take the inserted messages out of the queue. Pulled messages were not
+     * touched in memory (removeMessage with prepare) and are still locked in txList for the rollback.
+     */
+    private void undoFailedPrepare(StoreTransaction storeTransaction, List<Inserted> inserted, Exception cause) {
+        abortStoreTransaction(storeTransaction, "prepare", cause);
+        undoInserts(inserted, "prepare");
+    }
+
+    /**
+     * Commit or rollback of a recovered prepared transaction failed before its store transaction was committed:
+     * abort it, put the removed messages back and keep all of them locked, so the prepared transaction can be
+     * completed again.
+     */
+    private void undoFailedPreparedCompletion(StoreTransaction storeTransaction, List preparedList, String operation, Exception cause) {
+        abortStoreTransaction(storeTransaction, operation, cause);
+        restoreRemoved(preparedList, true, operation);
+        for (Object o : preparedList)
+            ((StoreId) o).setLocked(true);
     }
 
     private boolean checkDuplicate(MessageImpl message)
@@ -698,9 +815,10 @@ public class MessageQueue extends AbstractQueue {
             TransactionId transactionId = (TransactionId) localTxId;
             int type = transactionId.getTransactionType();
             if (transactionId.isAlreadyStored()) {
+                StoreTransaction storeTransaction = null;
+                List preparedList = transactionId.getPreparedList();
+                boolean committed = false;
                 try {
-                    StoreTransaction storeTransaction = null;
-                    List preparedList = transactionId.getPreparedList();
                     for (Object o : preparedList) {
                         StoreId storeId = (StoreId) o;
                         storeId.setLocked(false);
@@ -711,8 +829,11 @@ public class MessageQueue extends AbstractQueue {
                     beforeTransactionComplete();
                     if (storeTransaction != null)
                         storeTransaction.commit();
+                    committed = true;
                     ctx.storeSwiftlet.removePrepareLogRecord(transactionId.getLogRecord());
                 } catch (Exception e) {
+                    if (!committed)
+                        undoFailedPreparedCompletion(storeTransaction, preparedList, "commit", e);
                     throw new QueueException(e.toString());
                 }
                 clearTransaction(transactionId);
@@ -722,6 +843,8 @@ public class MessageQueue extends AbstractQueue {
                 if (!transactionId.isPrepared())
                     commit(localTxId);
                 else {
+                    // The store transaction was created by prepare and belongs to the prepared XA transaction: it is
+                    // not aborted here when its commit fails, the transaction manager decides (rollback aborts it).
                     try {
                         beforeTransactionComplete();
                         StoreTransaction st = transactionId.getStoreTransaction();
@@ -771,8 +894,10 @@ public class MessageQueue extends AbstractQueue {
             TransactionId transactionId = (TransactionId) tId;
             List txList = transactionId.getTxList();
             if (ctx.queueSpace.enabled) ctx.queueSpace.trace(getQueueName(), "commit: " + transactionId);
+            StoreTransaction storeTransaction = compositeTx;
+            List<Inserted> inserted = new ArrayList<>();
+            boolean committed = false;
             try {
-                StoreTransaction storeTransaction = compositeTx;
                 if (txList != null && !txList.isEmpty()) {
                     if (transactionId.getTransactionType() == TransactionId.PUSH_TRANSACTION) {
                         if (maxMessages > 0 && queueContent.size() + txList.size() > maxMessages) {
@@ -786,7 +911,7 @@ public class MessageQueue extends AbstractQueue {
                                 if (ctx.queueManager.isLogDuplicates())
                                     ctx.logSwiftlet.logWarning(getQueueName(), "commit: " + transactionId + ", duplicate message rejected: " + message);
                             } else
-                                storeTransaction = insertMessage((StoreWriteTransaction) storeTransaction, message);
+                                storeTransaction = insertMessage((StoreWriteTransaction) storeTransaction, message, null, inserted);
                         }
                         if (ctx.queueSpace.enabled)
                             ctx.queueSpace.trace(getQueueName(), "commit: " + transactionId + " SUCCESSFUL");
@@ -806,13 +931,18 @@ public class MessageQueue extends AbstractQueue {
                 beforeTransactionComplete();
                 if (storeTransaction != null && compositeTx == null)
                     storeTransaction.commit();
+                committed = true;
                 clearTransaction(transactionId);
                 // notify waiting get's
                 if (transactionId.getTransactionType() == TransactionId.PUSH_TRANSACTION)
                     notifyWaiters();
             } catch (QueueException e) {
+                if (!committed)
+                    undoFailedCommit(transactionId, txList, inserted, storeTransaction, e);
                 throw e;
             } catch (Exception e1) {
+                if (!committed)
+                    undoFailedCommit(transactionId, txList, inserted, storeTransaction, e1);
                 throw new QueueException(e1.toString());
             }
             if (getFlowController() != null)
@@ -833,8 +963,10 @@ public class MessageQueue extends AbstractQueue {
             final TransactionId transactionId = (TransactionId) tId;
             List txList = transactionId.getTxList();
             if (ctx.queueSpace.enabled) ctx.queueSpace.trace(getQueueName(), "commit: " + transactionId);
+            StoreTransaction storeTransaction = compositeTx;
+            List<Inserted> inserted = new ArrayList<>();
+            boolean completing = false;
             try {
-                StoreTransaction storeTransaction = compositeTx;
                 if (txList != null && !txList.isEmpty()) {
                     if (transactionId.getTransactionType() == TransactionId.PUSH_TRANSACTION) {
                         if (maxMessages > 0 && queueContent.size() + txList.size() > maxMessages) {
@@ -848,7 +980,7 @@ public class MessageQueue extends AbstractQueue {
                                 if (ctx.queueManager.isLogDuplicates())
                                     ctx.logSwiftlet.logWarning(getQueueName(), "commit: " + transactionId + ", duplicate message rejected: " + message);
                             } else
-                                storeTransaction = insertMessage((StoreWriteTransaction) storeTransaction, message);
+                                storeTransaction = insertMessage((StoreWriteTransaction) storeTransaction, message, null, inserted);
                         }
                         if (ctx.queueSpace.enabled)
                             ctx.queueSpace.trace(getQueueName(), "commit: " + transactionId + " SUCCESSFUL");
@@ -865,6 +997,8 @@ public class MessageQueue extends AbstractQueue {
                     }
                 }
                 beforeTransactionComplete();
+                // from here on the outcome is reported through the callback (the store's for a local transaction)
+                completing = true;
                 if (storeTransaction != null && compositeTx == null) {
                     asyncActive = true;
                     storeTransaction.commit(new AsyncCompletionCallback(callback) {
@@ -901,6 +1035,8 @@ public class MessageQueue extends AbstractQueue {
                     callback.notifyCallbackStack(true);
                 }
             } catch (Exception e) {
+                if (!completing)
+                    undoFailedCommit(transactionId, txList, inserted, storeTransaction, e);
                 removeTxId(transactionId);
                 callback.setException(e);
                 callback.notifyCallbackStack(false);
@@ -911,6 +1047,21 @@ public class MessageQueue extends AbstractQueue {
         } finally {
             queueLock.unlock();
         }
+    }
+
+    /**
+     * A one-phase commit failed before its store transaction was committed: abort the store transaction if this
+     * queue created it (a composite transaction belongs to its owner, who aborts it) and take back what the commit
+     * changed in memory. Inserted messages leave the queue; removed persistent messages return locked, as they
+     * are still in txList for the rollback.
+     */
+    private void undoFailedCommit(TransactionId transactionId, List txList, List<Inserted> inserted, StoreTransaction storeTransaction, Exception cause) {
+        if (compositeTx == null)
+            abortStoreTransaction(storeTransaction, "commit", cause);
+        if (transactionId.getTransactionType() == TransactionId.PUSH_TRANSACTION)
+            undoInserts(inserted, "commit");
+        else if (txList != null)
+            restoreRemoved(txList, true, "commit");
     }
 
     private void removeFromDuplicateLog(StoreId storeId) throws Exception {
@@ -932,9 +1083,10 @@ public class MessageQueue extends AbstractQueue {
             TransactionId transactionId = (TransactionId) localTxId;
             int type = transactionId.getTransactionType();
             if (transactionId.isAlreadyStored()) {
+                StoreTransaction storeTransaction = null;
+                List preparedList = transactionId.getPreparedList();
+                boolean committed = false;
                 try {
-                    StoreTransaction storeTransaction = null;
-                    List preparedList = transactionId.getPreparedList();
                     for (Object o : preparedList) {
                         StoreId storeId = (StoreId) o;
                         storeId.setLocked(false);
@@ -947,8 +1099,12 @@ public class MessageQueue extends AbstractQueue {
                     beforeTransactionComplete();
                     if (storeTransaction != null)
                         storeTransaction.commit();
+                    committed = true;
                     ctx.storeSwiftlet.removePrepareLogRecord(transactionId.getLogRecord());
                 } catch (Exception e) {
+                    // the duplicate backlog is not restored: it only serves duplicate detection
+                    if (!committed)
+                        undoFailedPreparedCompletion(storeTransaction, preparedList, "rollback", e);
                     throw new QueueException(e.toString());
                 }
                 clearTransaction(transactionId);
@@ -1015,11 +1171,11 @@ public class MessageQueue extends AbstractQueue {
                 throw new QueueException("queue " + getQueueName() + " is not running");
             TransactionId transactionId = (TransactionId) tId;
             if (ctx.queueSpace.enabled) ctx.queueSpace.trace(getQueueName(), "rollback: " + transactionId);
+            StoreReadTransaction srt = null;
             try {
                 List txList = transactionId.getTxList();
                 if (txList != null) {
                     if (transactionId.getTransactionType() == TransactionId.PULL_TRANSACTION) {
-                        StoreReadTransaction srt = null;
                         if (pStore != null && setRedelivered)
                             srt = pStore.createReadTransaction(setRedelivered);
                         // Unlock storeId's
@@ -1056,6 +1212,8 @@ public class MessageQueue extends AbstractQueue {
                     clearTransaction(transactionId);
                 }
             } catch (Exception e) {
+                // no-op if srt.abort() itself failed: that closed the transaction
+                abortStoreTransaction(srt, "rollback", e);
                 e.printStackTrace();
                 throw new QueueException(e.toString());
             }
@@ -1074,11 +1232,11 @@ public class MessageQueue extends AbstractQueue {
             }
             final TransactionId transactionId = (TransactionId) tId;
             if (ctx.queueSpace.enabled) ctx.queueSpace.trace(getQueueName(), "rollback: " + transactionId);
+            StoreReadTransaction srt = null;
             try {
                 List txList = transactionId.getTxList();
                 if (txList != null) {
                     if (transactionId.getTransactionType() == TransactionId.PULL_TRANSACTION) {
-                        StoreReadTransaction srt = null;
                         if (pStore != null && setRedelivered)
                             srt = pStore.createReadTransaction(setRedelivered);
                         // Unlock storeId's
@@ -1106,8 +1264,10 @@ public class MessageQueue extends AbstractQueue {
                         }
                         beforeTransactionComplete();
                         if (srt != null) {
+                            StoreReadTransaction abortTx = srt;
+                            srt = null; // aborted asynchronously from here on, the callback reports the outcome
                             asyncActive = true;
-                            srt.abort(new AsyncCompletionCallback(callback) {
+                            abortTx.abort(new AsyncCompletionCallback(callback) {
                                 public void done(boolean success) {
                                     queueLock.lock();
                                     try {
@@ -1141,6 +1301,7 @@ public class MessageQueue extends AbstractQueue {
                     callback.notifyCallbackStack(true);
                 }
             } catch (Exception e) {
+                abortStoreTransaction(srt, "rollback", e);
                 clearTransaction(transactionId);
                 asyncActive = false;
                 callback.setException(new QueueException(e.toString()));
@@ -1169,15 +1330,21 @@ public class MessageQueue extends AbstractQueue {
                 if (!removeIds.isEmpty()) {
                     for (StoreId removeId : removeIds) {
                         StoreReadTransaction srt = null;
-                        if (pStore != null)
-                            srt = pStore.createReadTransaction(false);
-                        if (ctx.queueManager.isLogExpired())
-                            ctx.logSwiftlet.logWarning(getQueueName(), "CleanUp, removing expired message: " + removeId);
-                        if (ctx.queueSpace.enabled)
-                            ctx.queueSpace.trace(getQueueName(), "CleanUp, removing expired message: " + removeId);
-                        removeMessage(srt, removeId);
-                        if (srt != null) {
-                            srt.commit();
+                        try {
+                            if (pStore != null)
+                                srt = pStore.createReadTransaction(false);
+                            if (ctx.queueManager.isLogExpired())
+                                ctx.logSwiftlet.logWarning(getQueueName(), "CleanUp, removing expired message: " + removeId);
+                            if (ctx.queueSpace.enabled)
+                                ctx.queueSpace.trace(getQueueName(), "CleanUp, removing expired message: " + removeId);
+                            removeMessage(srt, removeId);
+                            if (srt != null) {
+                                srt.commit();
+                            }
+                        } catch (Exception e) {
+                            abortStoreTransaction(srt, "cleanUpExpiredMessages", e);
+                            restoreRemoved(Collections.singletonList(removeId), false, "cleanUpExpiredMessages");
+                            throw e;
                         }
                     }
                     removeIds.clear();
@@ -1643,6 +1810,7 @@ public class MessageQueue extends AbstractQueue {
             return;
         }
         MessageEntry[] bulkBuffer = messageProcessor.getBulkBuffer();
+        List<StoreId> removeIds = null;
         try {
             long actTime = System.currentTimeMillis();
             boolean deliverExpired = alwaysDeliverExpired || ctx.queueManager.isDeliverExpired();
@@ -1656,7 +1824,6 @@ public class MessageQueue extends AbstractQueue {
                 messageProcessor.processException(e);
                 return;
             }
-            List<StoreId> removeIds = null;
             long maxBulkSize = messageProcessor.getMaxBulkSize();
             while (iterator.hasNext() && numberMessages < bulkBuffer.length && (maxBulkSize == -1 || currentBulkSize < maxBulkSize)) {
                 StoreId storeId = iterator.next();
@@ -1698,13 +1865,22 @@ public class MessageQueue extends AbstractQueue {
                 }
             }
             if (removeIds != null) {
-                StoreReadTransaction srt = pStore.createReadTransaction(false);
-                for (StoreId removeId : removeIds)
-                    srt.remove(((StoreEntry) removeId.getPersistentKey()).key);
-                srt.commit();
+                StoreReadTransaction srt = null;
+                try {
+                    srt = pStore.createReadTransaction(false);
+                    for (StoreId removeId : removeIds)
+                        srt.remove(((StoreEntry) removeId.getPersistentKey()).key);
+                    srt.commit();
+                } catch (Exception e) {
+                    abortStoreTransaction(srt, "_registerBulkMessageProcessor", e);
+                    throw e;
+                }
                 removeIds = null;
             }
         } catch (Exception e) {
+            // auto-committed persistent messages not removed from the store stay in the queue, they are not delivered
+            if (removeIds != null)
+                restoreRemoved(removeIds, false, "_registerBulkMessageProcessor");
             if (ctx.queueSpace.enabled) ctx.queueSpace.trace(getQueueName(), "Exception cache.get: " + e.getMessage());
             messageProcessor.processException(new QueueException("Exception cache.get: " + e.getMessage()));
             return;
@@ -1790,9 +1966,17 @@ public class MessageQueue extends AbstractQueue {
                         removeFromViews(storeId);
                     cache.remove(storeId);
                     if (pStore != null && storeId.isPersistent()) {
-                        StoreReadTransaction srt = pStore.createReadTransaction(false);
-                        srt.remove(((StoreEntry) storeId.getPersistentKey()).key);
-                        srt.commit();
+                        StoreReadTransaction srt = null;
+                        try {
+                            srt = pStore.createReadTransaction(false);
+                            srt.remove(((StoreEntry) storeId.getPersistentKey()).key);
+                            srt.commit();
+                        } catch (Exception e) {
+                            // not delivered: the message stays in the queue
+                            abortStoreTransaction(srt, "_registerMessageProcessor", e);
+                            restoreRemoved(Collections.singletonList(storeId), false, "_registerMessageProcessor");
+                            throw e;
+                        }
                     }
                 }
                 if (ctx.queueSpace.enabled)
@@ -1991,11 +2175,18 @@ public class MessageQueue extends AbstractQueue {
                     }
                     if (storeId != null) {
                         StoreReadTransaction srt = null;
-                        if (pStore != null && storeId.isPersistent())
-                            srt = pStore.createReadTransaction(false);
-                        removeMessage(srt, storeId);
-                        if (srt != null)
-                            srt.commit();
+                        try {
+                            if (pStore != null && storeId.isPersistent())
+                                srt = pStore.createReadTransaction(false);
+                            removeMessage(srt, storeId);
+                            if (srt != null)
+                                srt.commit();
+                        } catch (Exception e) {
+                            // still in txList, so it returns locked for the rollback
+                            abortStoreTransaction(srt, "acknowledgeMessage", e);
+                            restoreRemoved(Collections.singletonList(storeId), true, "acknowledgeMessage");
+                            throw e;
+                        }
                         txList.remove(storeId);
                         if (getFlowController() != null)
                             getFlowController().setReceiveMessageCount(1);
@@ -2040,9 +2231,17 @@ public class MessageQueue extends AbstractQueue {
                         if (getFlowController() != null)
                             getFlowController().setReceiveMessageCount(1);
                         StoreReadTransaction srt = null;
-                        if (pStore != null && storeId.isPersistent())
-                            srt = pStore.createReadTransaction(false);
-                        removeMessage(srt, storeId);
+                        try {
+                            if (pStore != null && storeId.isPersistent())
+                                srt = pStore.createReadTransaction(false);
+                            removeMessage(srt, storeId);
+                        } catch (Exception e) {
+                            // back into txList, locked, for the rollback
+                            abortStoreTransaction(srt, "acknowledgeMessage", e);
+                            restoreRemoved(Collections.singletonList(sid), true, "acknowledgeMessage");
+                            txList.add(sid);
+                            throw e;
+                        }
                         if (srt != null) {
                             asyncActive = true;
                             srt.commit(new AsyncCompletionCallback(callback) {
@@ -2086,12 +2285,13 @@ public class MessageQueue extends AbstractQueue {
             if (ctx.queueSpace.enabled)
                 ctx.queueSpace.trace(getQueueName(), "acknowledgeMessage txId=" + transactionId + " messageIndexList=" + messageIndexList);
             final List txList = transactionId.getTxList();
+            StoreReadTransaction srt = null;
+            List<StoreId> toRemove = new ArrayList<>();
+            boolean completing = false;
             try {
                 if (txList != null) {
                     long size = 0;
                     int n = 0;
-                    StoreReadTransaction srt = null;
-                    List<StoreId> toRemove = new ArrayList<>();
                     for (Object o : messageIndexList) {
                         MessageIndex messageIndex = (MessageIndex) o;
                         for (Iterator iter = txList.iterator(); iter.hasNext(); ) {
@@ -2101,9 +2301,9 @@ public class MessageQueue extends AbstractQueue {
                                     srt = pStore.createReadTransaction(false);
                                 size += storeId.getMsgSize();
                                 n++;
-                                removeMessage(srt, storeId);
                                 // Do not use iter.remove() as it is a snapshot iterator pointing to copy of the list
                                 toRemove.add(storeId);
+                                removeMessage(srt, storeId);
                             }
                         }
                     }
@@ -2111,6 +2311,7 @@ public class MessageQueue extends AbstractQueue {
                     callback.setResult(size);
                     if (getFlowController() != null)
                         getFlowController().setReceiveMessageCount(n);
+                    completing = true;
                     if (srt != null) {
                         asyncActive = true;
                         srt.commit(new AsyncCompletionCallback(callback) {
@@ -2126,6 +2327,11 @@ public class MessageQueue extends AbstractQueue {
                     }
                 }
             } catch (Exception e) {
+                if (!completing) {
+                    // txList is unchanged, so the messages return locked for the rollback
+                    abortStoreTransaction(srt, "acknowledgeMessages", e);
+                    restoreRemoved(toRemove, true, "acknowledgeMessages");
+                }
                 callback.setException(new QueueException(e.toString()));
                 callback.notifyCallbackStack(false);
                 asyncActive = false;
@@ -2295,9 +2501,16 @@ public class MessageQueue extends AbstractQueue {
                 if (queueContent.contains(messageIndex)) {
                     if (((StoreId) messageIndex).isLocked())
                         throw new MessageLockedException("Cannot delete message " + messageIndex + ". Message is currently locked by a consumer!");
-                    StoreReadTransaction srt = removeMessage(null, (StoreId) messageIndex);
-                    if (srt != null)
-                        srt.commit();
+                    StoreReadTransaction srt = null;
+                    try {
+                        srt = removeMessage(null, (StoreId) messageIndex);
+                        if (srt != null)
+                            srt.commit();
+                    } catch (Exception e) {
+                        abortStoreTransaction(srt, "removeMessageByIndex", e);
+                        restoreRemoved(Collections.singletonList(messageIndex), false, "removeMessageByIndex");
+                        throw e;
+                    }
                 }
             } catch (MessageLockedException mle) {
                 throw mle;
