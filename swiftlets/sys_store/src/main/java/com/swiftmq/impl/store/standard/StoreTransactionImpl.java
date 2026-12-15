@@ -20,6 +20,7 @@ package com.swiftmq.impl.store.standard;
 import com.swiftmq.impl.store.standard.cache.CacheReleaseListener;
 import com.swiftmq.impl.store.standard.index.MessagePageReference;
 import com.swiftmq.impl.store.standard.index.QueueIndex;
+import com.swiftmq.impl.store.standard.index.ReferenceUndoLog;
 import com.swiftmq.impl.store.standard.log.AbortLogRecord;
 import com.swiftmq.impl.store.standard.log.CommitLogRecord;
 import com.swiftmq.impl.store.standard.xa.PrepareLogRecordImpl;
@@ -40,6 +41,7 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
     List journal = null;
     List<Object> keys = null;
     List<MessagePageReference> messagePageRefs = null;
+    final ReferenceUndoLog referenceUndoLog = new ReferenceUndoLog();
     final AtomicBoolean closed = new AtomicBoolean(false);
     final AtomicBoolean txIdActive = new AtomicBoolean(false);
     PrepareLogRecordImpl prepareLogRecord = null;
@@ -79,6 +81,23 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
         }
     }
 
+    /**
+     * The commit record is submitted: the reference changes are final, LogManagerEventProcessor unmarks the
+     * active references once it is written.
+     */
+    protected void referencesCommitted() {
+        referenceUndoLog.forget();
+    }
+
+    /**
+     * Reverts the ReferenceMap changes of the journal before the journal itself is undone. A second call reverts
+     * nothing.
+     */
+    protected void undoReferences() {
+        referenceUndoLog.undo();
+        messagePageRefs = null; // reverted, never to be unmarked by a commit record
+    }
+
     protected boolean checkClosedAsync(AsyncCompletionCallback callback) {
         if (closed.get()) {
             callback.setException(new StoreException("Transaction is closed"));
@@ -116,6 +135,7 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
     protected StoreException rollbackFailedCommit(String operation, Exception e) {
         StoreException failure = failure(operation, e);
         try {
+            undoReferences();
             if (journal != null && journal.size() > 0) {
                 Semaphore undone = new Semaphore();
                 ctx.recoveryManager.abort(new AbortLogRecord(txId, undone, journal, this, null));
@@ -136,6 +156,7 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
      */
     protected void rollbackFailedCommit(String operation, Exception e, AsyncCompletionCallback localCallback) {
         localCallback.setException(failure(operation, e));
+        undoReferences();
         if (journal != null && journal.size() > 0) {
             try {
                 ctx.recoveryManager.abort(new AbortLogRecord(txId, null, journal, this, new AsyncCompletionCallback() {
@@ -167,6 +188,7 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
         try {
             if (journal != null && journal.size() > 0) {
                 ctx.recoveryManager.commit(new CommitLogRecord(txId, sem, journal, this, null, messagePageRefs));
+                referencesCommitted();
                 sem.waitHere();
             }
         } catch (Exception e) {
@@ -190,6 +212,7 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
         if (journal != null && journal.size() > 0) {
             try {
                 ctx.recoveryManager.commit(new CommitLogRecord(txId, null, journal, this, localCallback, messagePageRefs));
+                referencesCommitted();
             } catch (Exception e) {
                 rollbackFailedCommit("commit", e, localCallback);
             }
@@ -210,6 +233,7 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
             return;
         }
         try {
+            undoReferences();
             if (journal != null && journal.size() > 0) {
                 ctx.recoveryManager.abort(new AbortLogRecord(txId, sem, journal, this, null));
                 sem.waitHere();
@@ -230,6 +254,7 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
             return;
         }
         AsyncCompletionCallback localCallback = createLocalCallback(callback);
+        undoReferences();
         if (journal != null && journal.size() > 0) {
             try {
                 ctx.recoveryManager.abort(new AbortLogRecord(txId, null, journal, this, localCallback));

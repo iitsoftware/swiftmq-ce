@@ -47,7 +47,7 @@ public class StoreWriteTransactionImpl extends StoreTransactionImpl
         if (closed.get())
             throw new StoreException("Transaction is closed");
         try {
-            keys.add(queueIndex.add(storeEntry));
+            keys.add(queueIndex.add(storeEntry, false, referenceUndoLog));
         } catch (Exception e) {
             // the caller aborts the transaction, which undoes the partial insert and releases the txId
             throw failure("insert", e);
@@ -65,6 +65,7 @@ public class StoreWriteTransactionImpl extends StoreTransactionImpl
             ctx.preparedLog.add(prepareLogRecord);
             added = true;
             ctx.recoveryManager.commit(new CommitLogRecord(txId, sem, journal, this, null));
+            referencesCommitted();
             sem.waitHere();
         } catch (Exception e) {
             // not prepared: undo the inserts, release the txId and close, a later abort() is a no-op
@@ -105,9 +106,10 @@ public class StoreWriteTransactionImpl extends StoreTransactionImpl
         queueIndex.setJournal(journal);
         try {
             for (Object key : keys) {
-                addMessagePageReference(queueIndex.remove((QueueIndexEntry) key));
+                addMessagePageReference(queueIndex.remove((QueueIndexEntry) key, referenceUndoLog));
             }
             ctx.recoveryManager.commit(new CommitLogRecord(txId, sem, journal, this, messagePageRefs));
+            referencesCommitted();
             sem.waitHere();
         } catch (Exception e) {
             throw rollbackFailedCommit("abort", e);

@@ -25,6 +25,7 @@ import com.swiftmq.swiftlet.store.StoreEntry;
 import com.swiftmq.tools.collection.RingBuffer;
 
 import java.util.List;
+import java.util.Objects;
 
 public class QueueIndex extends Index {
     PageInputStream pis = null;
@@ -81,9 +82,17 @@ public class QueueIndex extends Index {
     }
 
     public QueueIndexEntry add(StoreEntry storeEntry, boolean referencable) throws Exception {
+        return add(storeEntry, referencable, null);
+    }
+
+    /**
+     * @param undoLog records the reference changes for the undo of the transaction, null if there is no undo
+     */
+    public QueueIndexEntry add(StoreEntry storeEntry, boolean referencable, ReferenceUndoLog undoLog) throws Exception {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/add, storeEntry=" + storeEntry);
         Integer pKey = (Integer) storeEntry.message.getPersistentKey();
         if (pKey == null || !referencable) {
+            Integer previousKey = pKey;
             try {
                 storeEntry.message.writeContent(pos);
                 pos.flush();
@@ -101,13 +110,17 @@ public class QueueIndex extends Index {
                 if (ctx.traceSpace.enabled)
                     ctx.traceSpace.trace("sys$store", toString() + "/add, storeEntry=" + storeEntry + ", NOT referenceable");
             }
+            // the undo frees the new pages, so the message must not keep a key to them
+            if (undoLog != null && !Objects.equals(previousKey, storeEntry.message.getPersistentKey()))
+                undoLog.persistentKeyChanged(storeEntry.message, previousKey);
         } else {
             if (ctx.traceSpace.enabled)
                 ctx.traceSpace.trace("sys$store", toString() + "/add, storeEntry=" + storeEntry + ", already persistet, old pKey=" + pKey);
         }
         if (referencable) {
-            MessagePageReference ref = ctx.referenceMap.getReference(pKey, true);
-            ref.incRefCount();
+            MessagePageReference ref = ctx.referenceMap.incRefCount(pKey);
+            if (undoLog != null)
+                undoLog.incremented(ctx.referenceMap, pKey, ref);
         }
         QueueIndexEntry entry = new QueueIndexEntry();
         entry.setKey(Long.valueOf(++maxKey));
@@ -125,16 +138,32 @@ public class QueueIndex extends Index {
     }
 
     public MessagePageReference remove(QueueIndexEntry indexEntry) throws Exception {
+        return remove(indexEntry, null);
+    }
+
+    /**
+     * Removes the entry. A message shared with other entries is kept: its reference is decremented and marked
+     * active until the commit is logged. The last reference deletes the message.
+     *
+     * @param undoLog records the reference changes for the undo of the transaction, null if there is no undo
+     * @return the active reference to unmark once the commit is logged, null if the message is deleted
+     */
+    public MessagePageReference remove(QueueIndexEntry indexEntry, ReferenceUndoLog undoLog) throws Exception {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/remove, indexEntry=" + indexEntry);
         remove(indexEntry.getKey());
         Integer rootPageNo = Integer.valueOf(indexEntry.getRootPageNo());
         MessagePageReference ref = ctx.referenceMap.getReference(rootPageNo, false);
-        if (ref != null)
+        if (ref != null) {
             ref = ref.decRefCountAndMarkActive();
+            if (ref != null && undoLog != null)
+                undoLog.decremented(ref);
+        }
         if (ref == null) {
             if (ctx.traceSpace.enabled)
                 ctx.traceSpace.trace("sys$store", toString() + "/remove, indexEntry=" + indexEntry + ", no more refs, REMOVE message");
-            ctx.referenceMap.removeReference(rootPageNo);
+            MessagePageReference removed = ctx.referenceMap.removeReference(rootPageNo);
+            if (undoLog != null)
+                undoLog.removed(ctx.referenceMap, rootPageNo, removed);
             MessagePage mp = new MessagePage(ctx.cacheManager.fetchAndPin(rootPageNo.intValue()));
             int next = -1;
             do {

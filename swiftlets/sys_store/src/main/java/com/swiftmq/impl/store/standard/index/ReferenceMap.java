@@ -36,6 +36,43 @@ public class ReferenceMap {
         return create ? map.computeIfAbsent(pageNo, key -> new MessagePageReference(ctx, key, 0)) : map.get(pageNo);
     }
 
+    /**
+     * Increments the reference count of a message root page, creating the reference if there is none.
+     * Atomic, so a concurrent removeReferencesLessThan(1) cannot drop a reference before it is counted.
+     *
+     * @return the reference
+     */
+    public MessagePageReference incRefCount(Integer pageNo) {
+        return map.compute(pageNo, (key, ref) -> {
+            if (ref == null)
+                ref = new MessagePageReference(ctx, key, 0);
+            ref.incRefCount();
+            return ref;
+        });
+    }
+
+    /**
+     * Undoes incRefCount: decrements the reference and drops it when nothing references the page anymore.
+     */
+    void undoIncRefCount(Integer pageNo, MessagePageReference ref) {
+        map.compute(pageNo, (key, current) -> {
+            ref.decRefCount();
+            return current == ref && ref.getRefCount() < 1 ? null : current;
+        });
+    }
+
+    /**
+     * Undoes removeReference: puts the removed reference back with its count. If the page got a new reference
+     * in the meantime, that one takes over the count of the removed one.
+     */
+    void restoreReference(Integer pageNo, MessagePageReference ref) {
+        map.merge(pageNo, ref, (current, removed) -> {
+            for (int i = removed.getRefCount(); i > 0; i--)
+                current.incRefCount();
+            return current;
+        });
+    }
+
     public void removeReferencesLessThan(long lessThan) {
         for (Iterator iter = map.entrySet().iterator(); iter.hasNext(); ) {
             MessagePageReference ref = (MessagePageReference) ((Map.Entry) iter.next()).getValue();
@@ -44,8 +81,11 @@ public class ReferenceMap {
         }
     }
 
-    public void removeReference(Integer pageNo) {
-        map.remove(pageNo);
+    /**
+     * @return the removed reference, null if there was none
+     */
+    public MessagePageReference removeReference(Integer pageNo) {
+        return map.remove(pageNo);
     }
 
     public void dump() {

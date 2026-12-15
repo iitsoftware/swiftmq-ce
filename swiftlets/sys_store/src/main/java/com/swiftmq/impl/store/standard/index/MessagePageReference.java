@@ -56,38 +56,75 @@ public class MessagePageReference {
         }
     }
 
-    public MessagePageReference decRefCountAndMarkActive() {
-        if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/decRefCountAndMarkActive ...");
+    /**
+     * Undoes incRefCount of a transaction that is undone.
+     */
+    public void decRefCount() {
         lock.lock();
         try {
-            if (refCount == 1) {
-                if (activeRefs > 0) {
-                    if (ctx.traceSpace.enabled)
-                        ctx.traceSpace.trace("sys$store", toString() + "/decRefCountAndMarkActive, await ...");
-                    noMoreActiveRefs.awaitUninterruptibly();
-                    if (ctx.traceSpace.enabled)
-                        ctx.traceSpace.trace("sys$store", toString() + "/decRefCountAndMarkActive, released ...");
-                }
-                return null;
-            } else {
-                refCount--;
-                activeRefs++;
-                if (ctx.traceSpace.enabled)
-                    ctx.traceSpace.trace("sys$store", toString() + "/decRefCountAndMarkActive, marked active");
-                return this;
-            }
+            refCount--;
         } finally {
             lock.unlock();
         }
     }
 
+    /**
+     * Decrements the reference count of a removed index entry and marks it active until the commit is logged.
+     * The last reference (refCount 1) is not decremented: it waits until no other removal is active and returns
+     * null, so the caller deletes the message. An active removal may still be undone, which raises refCount
+     * again, so the condition is checked again after every wakeup.
+     *
+     * @return this if other references remain, null if this was the last one
+     */
+    public MessagePageReference decRefCountAndMarkActive() {
+        if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/decRefCountAndMarkActive ...");
+        lock.lock();
+        try {
+            while (refCount == 1 && activeRefs > 0) {
+                if (ctx.traceSpace.enabled)
+                    ctx.traceSpace.trace("sys$store", toString() + "/decRefCountAndMarkActive, await ...");
+                noMoreActiveRefs.awaitUninterruptibly();
+                if (ctx.traceSpace.enabled)
+                    ctx.traceSpace.trace("sys$store", toString() + "/decRefCountAndMarkActive, released ...");
+            }
+            if (refCount == 1)
+                return null;
+            refCount--;
+            activeRefs++;
+            if (ctx.traceSpace.enabled)
+                ctx.traceSpace.trace("sys$store", toString() + "/decRefCountAndMarkActive, marked active");
+            return this;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * The commit of an active removal is logged: the removal is final.
+     */
     public void unMarkActive() {
         lock.lock();
         try {
             activeRefs--;
             if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/unMarkActive");
             if (activeRefs == 0)
-                noMoreActiveRefs.signal();
+                noMoreActiveRefs.signalAll();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * An active removal is undone: the reference counts again and is no longer active.
+     */
+    public void undoDecRefCountAndMarkActive() {
+        lock.lock();
+        try {
+            refCount++;
+            activeRefs--;
+            if (ctx.traceSpace.enabled)
+                ctx.traceSpace.trace("sys$store", toString() + "/undoDecRefCountAndMarkActive");
+            noMoreActiveRefs.signalAll(); // a waiting removal is no longer the last one
         } finally {
             lock.unlock();
         }

@@ -21,6 +21,7 @@ import com.swiftmq.impl.store.standard.cache.CacheReleaseListener;
 import com.swiftmq.impl.store.standard.index.MessagePageReference;
 import com.swiftmq.impl.store.standard.index.QueueIndex;
 import com.swiftmq.impl.store.standard.index.QueueIndexEntry;
+import com.swiftmq.impl.store.standard.index.ReferenceUndoLog;
 import com.swiftmq.impl.store.standard.log.AbortLogRecord;
 import com.swiftmq.impl.store.standard.log.CommitLogRecord;
 import com.swiftmq.impl.store.standard.log.LogAction;
@@ -47,6 +48,7 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
     List<RemovedKeyEntry> keysRemoved = null;
     List<QueueIndexEntry> keysInserted = null;
     List<LogAction> journal = null;
+    final ReferenceUndoLog referenceUndoLog = new ReferenceUndoLog();
     Semaphore sem = null;
     final AtomicBoolean closed = new AtomicBoolean(false);
     final AtomicBoolean markRedelivered = new AtomicBoolean(false);
@@ -118,7 +120,7 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
         if (keysInserted == null)
             keysInserted = new ArrayList<QueueIndexEntry>();
         try {
-            keysInserted.add(currentQueueIndex.get().add(storeEntry, referencable.get()));
+            keysInserted.add(currentQueueIndex.get().add(storeEntry, referencable.get(), referenceUndoLog));
         } catch (Exception e) {
             // the caller aborts the transaction, which undoes the partial insert and releases the txId
             throw failure("insert", e);
@@ -171,7 +173,7 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
         if (keysRemoved != null) {
             for (RemovedKeyEntry entry : keysRemoved) {
                 entry.queueIndex.setJournal(journal);
-                MessagePageReference ref = entry.queueIndex.remove(entry.key);
+                MessagePageReference ref = entry.queueIndex.remove(entry.key, referenceUndoLog);
                 if (ref != null) {
                     if (messagePageRefs == null)
                         messagePageRefs = new ArrayList<>();
@@ -192,6 +194,7 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
             List<MessagePageReference> messagePageRefs = processRemovedKeys();
             if (journal != null && journal.size() > 0) {
                 ctx.recoveryManager.commit(new CommitLogRecord(txId.get(), sem, journal, this, messagePageRefs));
+                referenceUndoLog.forget(); // final: LogManagerEventProcessor unmarks the active references
                 sem.waitHere();
                 removeTxId();
             } else
@@ -224,6 +227,7 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
      */
     private void rollbackFailedCommit(Exception e, AsyncCompletionCallback localCallback) {
         localCallback.setException(failure("commitTransaction", e));
+        referenceUndoLog.undo();
         if (journal != null && journal.size() > 0) {
             try {
                 ctx.recoveryManager.abort(new AbortLogRecord(txId.get(), null, journal, this, new AsyncCompletionCallback() {
@@ -247,9 +251,10 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
             return;
         try {
             List<MessagePageReference> messagePageRefs = processRemovedKeys();
-            if (journal != null && journal.size() > 0)
+            if (journal != null && journal.size() > 0) {
                 ctx.recoveryManager.commit(new CommitLogRecord(txId.get(), null, journal, this, localCallback, messagePageRefs));
-            else {
+                referenceUndoLog.forget(); // final: LogManagerEventProcessor unmarks the active references
+            } else {
                 localCallback.notifyCallbackStack(true);
                 removeTxId();
             }
@@ -268,6 +273,7 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
             return;
         }
         try {
+            referenceUndoLog.undo(); // the ReferenceMap changes of a failed commitTransaction or insert
             if (journal != null && journal.size() > 0) {
                 if (keysRemoved != null && markRedelivered.get())
                     ctx.recoveryManager.abort(new AbortLogRecord(txId.get(), null, journal, null));
@@ -302,6 +308,7 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
             return;
         }
         AsyncCompletionCallback localCallback = createLocalCallback(callback);
+        referenceUndoLog.undo(); // the ReferenceMap changes of a failed commitTransaction or insert
         boolean doNotify = true;
         if (journal != null && journal.size() > 0) {
             try {

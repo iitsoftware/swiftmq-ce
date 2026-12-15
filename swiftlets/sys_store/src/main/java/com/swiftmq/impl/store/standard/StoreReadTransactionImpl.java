@@ -76,7 +76,7 @@ public class StoreReadTransactionImpl extends StoreTransactionImpl
 
     private void removeKeys() throws Exception {
         for (int i = 0; i < keys.size(); i++) {
-            addMessagePageReference(queueIndex.remove((QueueIndexEntry) keys.get(i)));
+            addMessagePageReference(queueIndex.remove((QueueIndexEntry) keys.get(i), referenceUndoLog));
         }
     }
 
