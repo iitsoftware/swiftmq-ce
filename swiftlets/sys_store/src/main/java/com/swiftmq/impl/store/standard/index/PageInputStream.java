@@ -36,6 +36,7 @@ public class PageInputStream implements LengthCaptureDataInput {
     int pos = 0;
     int length = 0;
     long captureLength = 0;
+    int pagesRead = 0;
 
     public PageInputStream(StoreContext ctx) {
         this.ctx = ctx;
@@ -57,20 +58,32 @@ public class PageInputStream implements LengthCaptureDataInput {
         this.rootPageNo = rootPageNo;
         actPage = null;
         pos = 0;
+        pagesRead = 0;
         flipPage(rootPageNo);
     }
 
     private void flipPage(int pageNo) throws IOException {
+        // A damaged page chain (cycle, dangling next pointer, garbage length) must end in an exception, never in an endless loop:
+        // a message can't span more pages than the store has.
+        int numberPages = ctx.stableStore.getNumberPages();
+        if (pageNo < 0 || pageNo >= numberPages)
+            throw new IOException("message page " + pageNo + " is out of range [0.." + (numberPages - 1) + "], rootPageNo=" + rootPageNo);
+        if (++pagesRead > numberPages)
+            throw new IOException("message page chain of rootPageNo " + rootPageNo + " contains a cycle");
+        MessagePage mp;
         try {
-            actPage = new MessagePage(ctx.cacheManager.fetchAndPin(pageNo));
-            if (ctx.traceSpace.enabled)
-                ctx.traceSpace.trace("sys$store", toString() + "/flipPage, pageNo=" + pageNo + ", data length=" + actPage.getLength() + " ...");
-            pageList.add(pageNo);
-            pos = MessagePage.START_DATA;
-            length = actPage.getLength();
+            mp = new MessagePage(ctx.cacheManager.fetchAndPin(pageNo));
         } catch (Exception e) {
             throw new IOException(e.toString());
         }
+        pageList.add(pageNo);
+        if (mp.getLength() < MessagePage.START_DATA || mp.getLength() > mp.page.data.length)
+            throw new IOException("message page " + pageNo + " has an invalid length " + mp.getLength() + ", rootPageNo=" + rootPageNo);
+        actPage = mp;
+        if (ctx.traceSpace.enabled)
+            ctx.traceSpace.trace("sys$store", toString() + "/flipPage, pageNo=" + pageNo + ", data length=" + actPage.getLength() + " ...");
+        pos = MessagePage.START_DATA;
+        length = actPage.getLength();
         if (ctx.traceSpace.enabled)
             ctx.traceSpace.trace("sys$store", toString() + "/flipPage, pageNo=" + pageNo + " pageRecorder=" + pageRecorder);
         if (pageRecorder != null)
@@ -80,7 +93,7 @@ public class PageInputStream implements LengthCaptureDataInput {
     }
 
     public int read() throws IOException {
-        if (pos >= length) {
+        while (pos >= length) {
             int next = actPage.getNextPage();
             if (next == -1)
                 return -1;

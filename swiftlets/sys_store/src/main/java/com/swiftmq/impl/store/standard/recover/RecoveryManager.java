@@ -25,7 +25,6 @@ import com.swiftmq.impl.store.standard.pagedb.PageSize;
 import com.swiftmq.tools.concurrent.Semaphore;
 
 import java.io.FileWriter;
-import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.RandomAccessFile;
 import java.util.List;
@@ -165,17 +164,12 @@ public class RecoveryManager {
                 ctx.traceSpace.trace("sys$store", this + "/processLogRecord, magic doesn't match, end of log");
             return false;
         }
-        if (!lr.isComplete()) {
-            if (ctx.traceSpace.enabled)
-                ctx.traceSpace.trace("sys$store", this + "/processLogRecord, log record isn't complete!");
-        }
+        // Only complete log records get here: readContent throws before a record is complete
         List journal = lr.getJournal();
         if (journal != null && journal.size() > 0) {
             switch (lr.getLogType()) {
                 case LogRecord.COMMIT:
                     processCommit(journal);
-                    if (!lr.isComplete())
-                        processAbort(journal);
                     break;
                 case LogRecord.ABORT:
                     processCommit(journal);
@@ -199,46 +193,46 @@ public class RecoveryManager {
         RandomAccessFile logFile = ctx.logManager.getLogFile();
         logFile.seek(0);
         if (logFile.length() > 0) {
-            long bucket = logFile.length() / 10;
+            long bucket = Math.max(1, logFile.length() / 10); // a log shorter than 10 bytes must not divide by zero
             long lastPercent = 0;
             ctx.cacheManager.setForceEnsure(true);
-            LogRecord lr = null;
             boolean first = true;
             boolean startLogRecOnly = false;
             int nLogRecs = 0;
             boolean startMsgPrinted = false;
-            try {
-                for (; ; ) {
-                    try {
-                        lr = LogRecord.create(logFile.readInt());
-                        lr.readContent(logFile, magic != -1);
-                        if (!processLogRecord(lr, first))
-                            break;
-                        first = false;
-                        nLogRecs++;
-                        if (!startMsgPrinted && (magic == -1 && nLogRecs == 1 || nLogRecs == 2)) {
-                            System.out.println("+++ RecoveryManager/restarting, processing transaction log...");
-                            startMsgPrinted = true;
-                        }
-                        startLogRecOnly = lr.getLogType() == LogRecord.START;
-                    } catch (Exception e) {
-                        // Exception means it is not possible anymore to construct a log record
+            for (; ; ) {
+                try {
+                    LogRecord lr = LogRecord.create(logFile.readInt());
+                    if (lr == null) {
+                        // Unknown record type: garbage after the last record
+                        if (ctx.traceSpace.enabled)
+                            ctx.traceSpace.trace("sys$store", this + "/restart, unknown log record type, end of log");
                         if (startMsgPrinted)
                             System.out.println("+++ RecoveryManager/restart, end of log detected.");
                         break;
                     }
-                    lr = null;
-                    if (logFile.getFilePointer() / bucket > lastPercent) {
-                        if (startMsgPrinted)
-                            System.out.println("+++ RecoveryManager/restart, " + (logFile.getFilePointer() / bucket) + "0% so far...");
-                        lastPercent = logFile.getFilePointer() / bucket;
-                        ctx.cacheManager.flush();
+                    lr.readContent(logFile, magic != -1);
+                    if (!processLogRecord(lr, first))
+                        break;
+                    first = false;
+                    nLogRecs++;
+                    if (!startMsgPrinted && (magic == -1 && nLogRecs == 1 || nLogRecs == 2)) {
+                        System.out.println("+++ RecoveryManager/restarting, processing transaction log...");
+                        startMsgPrinted = true;
                     }
+                    startLogRecOnly = lr.getLogType() == LogRecord.START;
+                } catch (Exception e) {
+                    // Exception means it is not possible anymore to construct a log record
+                    if (startMsgPrinted)
+                        System.out.println("+++ RecoveryManager/restart, end of log detected.");
+                    break;
                 }
-            } catch (IOException ioe) {
-                // OK, End of log, process the last one
-                if (lr != null)
-                    processLogRecord(lr, first);
+                if (logFile.getFilePointer() / bucket > lastPercent) {
+                    if (startMsgPrinted)
+                        System.out.println("+++ RecoveryManager/restart, " + (logFile.getFilePointer() / bucket) + "0% so far...");
+                    lastPercent = logFile.getFilePointer() / bucket;
+                    ctx.cacheManager.flush();
+                }
             }
             if (!ccheck)
                 ccheck = !startLogRecOnly;

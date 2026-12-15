@@ -320,11 +320,20 @@ public class StableStore implements TimerListener, MgmtListener {
         Page p = createPage(pageNo);
         long seekPoint = (long) pageNo * (long) PageSize.getCurrent();
         position(seekPoint, p.data.length);
-        file.read(p.data);
+        try {
+            file.readFully(p.data);
+        } catch (Exception e) {
+            position = -1; // file pointer is undefined now, force a seek on the next access
+            throw e;
+        }
         p.empty = p.data[0] == 1;
         if (ctx.traceSpace.enabled)
             ctx.traceSpace.trace("sys$store", toString() + "/loadPage, pageNo=" + pageNo + ", empty=" + p.empty);
         return p;
+    }
+
+    public String getFilename() {
+        return filename;
     }
 
     public int getNumberPages() {
@@ -365,24 +374,27 @@ public class StableStore implements TimerListener, MgmtListener {
             ctx.traceSpace.trace("sys$store", toString() + "/ensure, numberPages=" + numberPages);
     }
 
+    private void checkRange(String operation, int pageNo) throws Exception {
+        int n = numberPages.get();
+        if (pageNo < 0 || pageNo >= n)
+            throwException(operation + " pageNo " + pageNo + " is out of range [0.." + (n - 1) + "]");
+    }
+
     public Page get(int pageNo) throws Exception {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/get, pageNo=" + pageNo);
-        if (pageNo > numberPages.get())
-            throwException("get pageNo " + pageNo + " is out of range [0.." + (numberPages) + "]");
+        checkRange("get", pageNo);
         return loadPage(pageNo);
     }
 
     public void put(Page page) throws Exception {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/put, page=" + page);
-        if (page.pageNo > numberPages.get())
-            throwException("put pageNo " + page.pageNo + " is out of range [0.." + (numberPages) + "]");
+        checkRange("put", page.pageNo);
         writePage(page);
     }
 
     public void free(Page page) throws Exception {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/free, page=" + page);
-        if (page.pageNo > numberPages.get())
-            throwException("free pageNo " + page.pageNo + " is out of range [0.." + (numberPages) + "]");
+        checkRange("free", page.pageNo);
         page.empty = true;
         writePage(page);
         if (freePoolEnabled)
