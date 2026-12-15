@@ -151,6 +151,7 @@ public class RecoveryManager {
                     byte[] bi = ((DeleteLogAction) la).getBeforeImage();
                     Page p = ctx.cacheManager.fetchAndPin(pageNo);
                     p.dirty = true;
+                    p.empty = false; // the before image is a live page; empty would free it at the next flush
                     System.arraycopy(bi, 0, p.data, 0, bi.length);
                     ctx.cacheManager.unpin(p.pageNo);
                     break;

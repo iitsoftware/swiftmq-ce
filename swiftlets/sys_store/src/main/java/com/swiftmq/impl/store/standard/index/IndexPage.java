@@ -21,6 +21,7 @@ import com.swiftmq.impl.store.standard.StoreContext;
 import com.swiftmq.impl.store.standard.cache.Page;
 import com.swiftmq.impl.store.standard.log.UpdatePortionLogAction;
 import com.swiftmq.impl.store.standard.pagedb.PageSize;
+import com.swiftmq.swiftlet.store.StoreException;
 
 import java.util.Iterator;
 import java.util.List;
@@ -322,6 +323,31 @@ public abstract class IndexPage implements Iterator {
         if (maxKey == null && nEntries > 0)
             selectMinMaxKey();
         return maxKey;
+    }
+
+    /**
+     * Min key of a page with entries. A page whose header counts entries but holds no valid one is inconsistent:
+     * throws a StoreException naming the index and the page instead of returning null.
+     */
+    Comparable getRequiredMinKey(Index index) throws StoreException {
+        Comparable key = getMinKey();
+        if (key == null)
+            throw inconsistent(index);
+        return key;
+    }
+
+    /**
+     * Max key of a page with entries, see getRequiredMinKey.
+     */
+    Comparable getRequiredMaxKey(Index index) throws StoreException {
+        Comparable key = getMaxKey();
+        if (key == null)
+            throw inconsistent(index);
+        return key;
+    }
+
+    private StoreException inconsistent(Index index) {
+        return new StoreException(index + ": index page " + pageNo + " is inconsistent, nEntries=" + nEntries + ", nValid=" + nValid + " but no valid entry");
     }
 
     // Iterator implementation

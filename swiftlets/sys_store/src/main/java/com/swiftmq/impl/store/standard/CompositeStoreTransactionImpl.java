@@ -120,8 +120,8 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
         try {
             keysInserted.add(currentQueueIndex.get().add(storeEntry, referencable.get()));
         } catch (Exception e) {
-            e.printStackTrace();
-            throw new StoreException(e.getMessage());
+            // the caller aborts the transaction, which undoes the partial insert and releases the txId
+            throw failure("insert", e);
         }
         if (ctx.traceSpace.enabled)
             ctx.traceSpace.trace("sys$store", toString() + "/insert done, storeEntry=" + storeEntry);
@@ -204,10 +204,39 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
     }
 
     private void removeTxId() {
-        if (txId.get() != -1) {
-            ctx.transactionManager.removeTxId(txId.get());
-            txId.set(-1);
+        long id = txId.getAndSet(-1);
+        if (id != -1)
+            ctx.transactionManager.removeTxId(id);
+    }
+
+    /**
+     * Logs a failed store operation and returns the StoreException to report. Keeps the message of the cause,
+     * or its class if there is no message.
+     */
+    private StoreException failure(String operation, Exception e) {
+        ctx.logSwiftlet.logError("sys$store", toString() + "/" + operation + " failed, exception=" + e);
+        return new StoreException(e.getMessage() != null ? e.getMessage() : e.toString());
+    }
+
+    /**
+     * An async commit failed before its log record was written: undo the journal, then report the failure through
+     * localCallback, which releases the txId and closes the transaction.
+     */
+    private void rollbackFailedCommit(Exception e, AsyncCompletionCallback localCallback) {
+        localCallback.setException(failure("commitTransaction", e));
+        if (journal != null && journal.size() > 0) {
+            try {
+                ctx.recoveryManager.abort(new AbortLogRecord(txId.get(), null, journal, this, new AsyncCompletionCallback() {
+                    public void done(boolean success) {
+                        localCallback.notifyCallbackStack(false);
+                    }
+                }));
+                return;
+            } catch (Exception ae) {
+                failure("commitTransaction, undo", ae);
+            }
         }
+        localCallback.notifyCallbackStack(false);
     }
 
     public void commitTransaction(AsyncCompletionCallback callback) {
@@ -225,9 +254,7 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
                 removeTxId();
             }
         } catch (Exception e) {
-            localCallback.setException(new StoreException(e.toString()));
-            localCallback.notifyCallbackStack(false);
-            removeTxId();
+            rollbackFailedCommit(e, localCallback);
         }
 
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/commit (callback) ... done.");
@@ -235,8 +262,11 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
 
     public void abortTransaction() throws StoreException {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abortTransaction...");
-        if (closed.get())
-            throw new StoreException("Transaction is closed");
+        if (closed.get()) {
+            // committed, aborted or closed by a failed commit: nothing left to undo
+            if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abortTransaction, already closed");
+            return;
+        }
         try {
             if (journal != null && journal.size() > 0) {
                 if (keysRemoved != null && markRedelivered.get())
@@ -256,19 +286,22 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
                 ctx.recoveryManager.commit(new CommitLogRecord(txId.get(), sem, newJournal, this, null));
                 sem.waitHere();
             }
+        } catch (Exception e) {
+            throw failure("abortTransaction", e);
+        } finally {
             removeTxId();
             close();
-        } catch (Exception e) {
-            throw new StoreException(e.getMessage());
         }
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abortTransaction...done.");
     }
 
     public void abortTransaction(AsyncCompletionCallback callback) {
-        AsyncCompletionCallback localCallback = createLocalCallback(callback);
-        checkClosedAsync(localCallback);
-        if (localCallback.isNotified())
+        if (closed.get()) {
+            // committed, aborted or closed by a failed commit: nothing left to undo
+            callback.notifyCallbackStack(true);
             return;
+        }
+        AsyncCompletionCallback localCallback = createLocalCallback(callback);
         boolean doNotify = true;
         if (journal != null && journal.size() > 0) {
             try {
@@ -302,7 +335,7 @@ public class CompositeStoreTransactionImpl extends CompositeStoreTransaction imp
             }
         }
         if (doNotify)
-            callback.notifyCallbackStack(true);
+            localCallback.notifyCallbackStack(true); // releases the txId of an insert that left no journal
     }
 
     protected void close() {

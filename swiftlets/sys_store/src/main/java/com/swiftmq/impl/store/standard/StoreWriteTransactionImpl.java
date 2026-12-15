@@ -35,7 +35,7 @@ public class StoreWriteTransactionImpl extends StoreTransactionImpl
 
     StoreWriteTransactionImpl(StoreContext ctx, String queueName, QueueIndex queueIndex) {
         super(ctx, queueName, queueIndex);
-        txId = ctx.transactionManager.createTxId();
+        acquireTxId();
         journal = new ArrayList();
         queueIndex.setJournal(journal);
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/create...");
@@ -49,8 +49,8 @@ public class StoreWriteTransactionImpl extends StoreTransactionImpl
         try {
             keys.add(queueIndex.add(storeEntry));
         } catch (Exception e) {
-            e.printStackTrace();
-            throw new StoreException(e.getMessage());
+            // the caller aborts the transaction, which undoes the partial insert and releases the txId
+            throw failure("insert", e);
         }
         if (ctx.traceSpace.enabled)
             ctx.traceSpace.trace("sys$store", toString() + "/insert done, storeEntry=" + storeEntry);
@@ -59,15 +59,26 @@ public class StoreWriteTransactionImpl extends StoreTransactionImpl
     public void prepare(XidImpl globalTxId) throws StoreException {
         if (ctx.traceSpace.enabled)
             ctx.traceSpace.trace("sys$store", toString() + "/prepare, globalTxId=" + globalTxId);
+        boolean added = false;
         try {
             prepareLogRecord = new PrepareLogRecordImpl(PrepareLogRecordImpl.WRITE_TRANSACTION, queueName, globalTxId, keys);
             ctx.preparedLog.add(prepareLogRecord);
+            added = true;
             ctx.recoveryManager.commit(new CommitLogRecord(txId, sem, journal, this, null));
             sem.waitHere();
-            ctx.transactionManager.removeTxId(txId);
         } catch (Exception e) {
-            throw new StoreException(e.getMessage());
+            // not prepared: undo the inserts, release the txId and close, a later abort() is a no-op
+            if (added) {
+                try {
+                    ctx.preparedLog.remove(prepareLogRecord);
+                } catch (Exception re) {
+                    failure("prepare, remove prepare log record", re);
+                }
+            }
+            prepareLogRecord = null;
+            throw rollbackFailedCommit("prepare", e);
         }
+        releaseTxId();
         if (ctx.traceSpace.enabled)
             ctx.traceSpace.trace("sys$store", toString() + "/prepare, globalTxId=" + globalTxId + ", done");
     }
@@ -88,7 +99,7 @@ public class StoreWriteTransactionImpl extends StoreTransactionImpl
 
     public void abort(XidImpl globalTxId) throws StoreException {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abort, globalTxId: " + globalTxId);
-        txId = ctx.transactionManager.createTxId();
+        acquireTxId();
         sem = new Semaphore();
         journal = new ArrayList();
         queueIndex.setJournal(journal);
@@ -98,10 +109,10 @@ public class StoreWriteTransactionImpl extends StoreTransactionImpl
             }
             ctx.recoveryManager.commit(new CommitLogRecord(txId, sem, journal, this, messagePageRefs));
             sem.waitHere();
-            ctx.transactionManager.removeTxId(txId);
         } catch (Exception e) {
-            throw new StoreException(e.toString());
+            throw rollbackFailedCommit("abort", e);
         }
+        releaseTxId();
         if (prepareLogRecord != null) {
             try {
                 ctx.preparedLog.remove(prepareLogRecord);

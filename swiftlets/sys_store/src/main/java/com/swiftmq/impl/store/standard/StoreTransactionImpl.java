@@ -41,6 +41,7 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
     List<Object> keys = null;
     List<MessagePageReference> messagePageRefs = null;
     final AtomicBoolean closed = new AtomicBoolean(false);
+    final AtomicBoolean txIdActive = new AtomicBoolean(false);
     PrepareLogRecordImpl prepareLogRecord = null;
     long txId = -1;
 
@@ -50,6 +51,24 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
         this.queueIndex = queueIndex;
         sem = new Semaphore();
         keys = new ArrayList();
+    }
+
+    /**
+     * Creates the txId of the next store operation. Every acquired txId must be released exactly once by
+     * releaseTxId(): a leaked txId keeps the next checkpoint from completing, and every createTxId waits for it.
+     */
+    protected void acquireTxId() {
+        releaseTxId(); // never overwrite (and so leak) an active txId
+        txId = ctx.transactionManager.createTxId();
+        txIdActive.set(true);
+    }
+
+    /**
+     * Releases the txId acquired by acquireTxId(). No-op if there is none or it is already released.
+     */
+    protected void releaseTxId() {
+        if (txIdActive.compareAndSet(true, false))
+            ctx.transactionManager.removeTxId(txId);
     }
 
     protected void addMessagePageReference(MessagePageReference ref) {
@@ -71,12 +90,65 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
     protected AsyncCompletionCallback createLocalCallback(AsyncCompletionCallback callback) {
         return new AsyncCompletionCallback(callback) {
             public void done(boolean success) {
-                ctx.transactionManager.removeTxId(txId);
+                releaseTxId();
                 close();
                 if (!success)
                     next.setException(getException());
             }
         };
+    }
+
+    /**
+     * Logs a failed store operation and returns the StoreException to report. Keeps the message of the cause,
+     * or its class if there is no message.
+     */
+    protected StoreException failure(String operation, Exception e) {
+        ctx.logSwiftlet.logError("sys$store", toString() + "/" + operation + " failed, queue=" + queueName + ", exception=" + e);
+        return new StoreException(e.getMessage() != null ? e.getMessage() : e.toString());
+    }
+
+    /**
+     * A commit failed before its log record was written. Undoes the journal (abort semantics), releases the txId
+     * and closes the transaction, so a later abort() is a no-op.
+     *
+     * @return the failure to throw
+     */
+    protected StoreException rollbackFailedCommit(String operation, Exception e) {
+        StoreException failure = failure(operation, e);
+        try {
+            if (journal != null && journal.size() > 0) {
+                Semaphore undone = new Semaphore();
+                ctx.recoveryManager.abort(new AbortLogRecord(txId, undone, journal, this, null));
+                undone.waitHere();
+            }
+        } catch (Exception ae) {
+            failure(operation + ", undo", ae);
+        } finally {
+            releaseTxId();
+            close();
+        }
+        return failure;
+    }
+
+    /**
+     * Async variant of rollbackFailedCommit: the failure is reported through localCallback (which releases the
+     * txId and closes the transaction) once the undo is logged.
+     */
+    protected void rollbackFailedCommit(String operation, Exception e, AsyncCompletionCallback localCallback) {
+        localCallback.setException(failure(operation, e));
+        if (journal != null && journal.size() > 0) {
+            try {
+                ctx.recoveryManager.abort(new AbortLogRecord(txId, null, journal, this, new AsyncCompletionCallback() {
+                    public void done(boolean success) {
+                        localCallback.notifyCallbackStack(false);
+                    }
+                }));
+                return;
+            } catch (Exception ae) {
+                failure(operation + ", undo", ae);
+            }
+        }
+        localCallback.notifyCallbackStack(false);
     }
 
     public void releaseCache() {
@@ -97,11 +169,11 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
                 ctx.recoveryManager.commit(new CommitLogRecord(txId, sem, journal, this, null, messagePageRefs));
                 sem.waitHere();
             }
-            ctx.transactionManager.removeTxId(txId);
-            close();
         } catch (Exception e) {
-            throw new StoreException(e.toString());
+            throw rollbackFailedCommit("commit", e);
         }
+        releaseTxId();
+        close();
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/commit...done.");
     }
 
@@ -110,52 +182,63 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
         AsyncCompletionCallback localCallback = createLocalCallback(callback);
         if (checkClosedAsync(localCallback))
             return;
+        commitJournal(localCallback);
+        if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/commit (callback) ... done.");
+    }
+
+    protected void commitJournal(AsyncCompletionCallback localCallback) {
         if (journal != null && journal.size() > 0) {
             try {
                 ctx.recoveryManager.commit(new CommitLogRecord(txId, null, journal, this, localCallback, messagePageRefs));
             } catch (Exception e) {
-                localCallback.setException(new StoreException(e.toString()));
-                localCallback.notifyCallbackStack(false);
+                rollbackFailedCommit("commit", e, localCallback);
             }
         } else
             localCallback.notifyCallbackStack(true);
-
-        if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/commit (callback) ... done.");
     }
 
+    /**
+     * Undoes the journal, releases the txId and closes the transaction. A closed transaction (committed, aborted,
+     * or closed by a failed commit) has nothing left to undo: abort returns quietly, so callers may abort after
+     * any failure.
+     */
     public void abort()
             throws StoreException {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abort...");
-        if (closed.get())
-            throw new StoreException("Transaction is closed");
+        if (closed.get()) {
+            if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abort, already closed");
+            return;
+        }
         try {
             if (journal != null && journal.size() > 0) {
                 ctx.recoveryManager.abort(new AbortLogRecord(txId, sem, journal, this, null));
                 sem.waitHere();
             }
-            ctx.transactionManager.removeTxId(txId);
-            close();
         } catch (Exception e) {
-            throw new StoreException(e.getMessage());
+            throw failure("abort", e);
+        } finally {
+            releaseTxId();
+            close();
         }
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abort...done.");
     }
 
     public void abort(AsyncCompletionCallback callback) {
+        if (closed.get()) {
+            if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abort (callback), already closed");
+            callback.notifyCallbackStack(true);
+            return;
+        }
         AsyncCompletionCallback localCallback = createLocalCallback(callback);
-        if (checkClosedAsync(localCallback))
-            return;
-        if (localCallback.isNotified())
-            return;
         if (journal != null && journal.size() > 0) {
             try {
                 ctx.recoveryManager.abort(new AbortLogRecord(txId, null, journal, this, localCallback));
             } catch (Exception e) {
-                localCallback.setException(new StoreException(e.toString()));
+                localCallback.setException(failure("abort", e));
                 localCallback.notifyCallbackStack(false);
             }
         } else
-            callback.notifyCallbackStack(true);
+            localCallback.notifyCallbackStack(true);
     }
 
     protected void close() {
@@ -170,4 +253,3 @@ public abstract class StoreTransactionImpl implements StoreTransaction, CacheRel
         return "queueIndex=" + queueIndex;
     }
 }
-

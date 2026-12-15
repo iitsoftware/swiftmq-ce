@@ -19,7 +19,6 @@ package com.swiftmq.impl.store.standard;
 
 import com.swiftmq.impl.store.standard.index.QueueIndex;
 import com.swiftmq.impl.store.standard.index.QueueIndexEntry;
-import com.swiftmq.impl.store.standard.log.CommitLogRecord;
 import com.swiftmq.impl.store.standard.xa.PrepareLogRecordImpl;
 import com.swiftmq.jms.XidImpl;
 import com.swiftmq.swiftlet.store.StoreException;
@@ -66,13 +65,19 @@ public class StoreReadTransactionImpl extends StoreTransactionImpl
             ctx.traceSpace.trace("sys$store", toString() + "/commit, globalTxId: " + globalTxId);
         try {
             ctx.preparedLog.remove(prepareLogRecord);
-            commit();
         } catch (IOException e) {
             throw new StoreException(e.toString());
         }
-        prepareLogRecord = null;
+        prepareLogRecord = null; // removed: a later abort(globalTxId) must not remove it again
+        commit();
         if (ctx.traceSpace.enabled)
             ctx.traceSpace.trace("sys$store", toString() + "/commit, globalTxId: " + globalTxId + ", done");
+    }
+
+    private void removeKeys() throws Exception {
+        for (int i = 0; i < keys.size(); i++) {
+            addMessagePageReference(queueIndex.remove((QueueIndexEntry) keys.get(i)));
+        }
     }
 
     public void commit()
@@ -80,16 +85,14 @@ public class StoreReadTransactionImpl extends StoreTransactionImpl
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/commit...");
         if (closed.get())
             throw new StoreException("Transaction is closed");
-        txId = ctx.transactionManager.createTxId();
+        acquireTxId();
         journal = new ArrayList();
         queueIndex.setJournal(journal);
         try {
-            for (int i = 0; i < keys.size(); i++) {
-                addMessagePageReference(queueIndex.remove((QueueIndexEntry) keys.get(i)));
-            }
+            removeKeys();
         } catch (Exception e) {
-            e.printStackTrace();
-            throw new StoreException(e.getMessage());
+            // undo the removals done so far, release the txId, close
+            throw rollbackFailedCommit("commit", e);
         }
         keys.clear();
         super.commit();
@@ -101,29 +104,18 @@ public class StoreReadTransactionImpl extends StoreTransactionImpl
         AsyncCompletionCallback localCallback = createLocalCallback(callback);
         if (checkClosedAsync(localCallback))
             return;
-        txId = ctx.transactionManager.createTxId();
+        acquireTxId();
         journal = new ArrayList();
         queueIndex.setJournal(journal);
         try {
-            for (int i = 0; i < keys.size(); i++) {
-                addMessagePageReference(queueIndex.remove((QueueIndexEntry) keys.get(i)));
-            }
+            removeKeys();
         } catch (Exception e) {
-            e.printStackTrace();
-            localCallback.setException(e);
-            localCallback.notifyCallbackStack(false);
+            // undo the removals done so far; localCallback releases the txId and closes
+            rollbackFailedCommit("commit", e, localCallback);
             return;
         }
         keys.clear();
-        if (journal != null && journal.size() > 0) {
-            try {
-                ctx.recoveryManager.commit(new CommitLogRecord(txId, null, journal, this, localCallback, messagePageRefs));
-            } catch (Exception e) {
-                localCallback.setException(new StoreException(e.toString()));
-                localCallback.notifyCallbackStack(false);
-            }
-        } else
-            localCallback.notifyCallbackStack(true);
+        commitJournal(localCallback);
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/commit...done.");
     }
 
@@ -142,10 +134,18 @@ public class StoreReadTransactionImpl extends StoreTransactionImpl
             ctx.traceSpace.trace("sys$store", toString() + "/abort, globalTxId: " + globalTxId + ", done");
     }
 
+    /**
+     * Commits the redelivered settings. A closed transaction (committed, aborted, or closed by a failed commit)
+     * has nothing left to abort: return quietly.
+     */
     public void abort()
             throws StoreException {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abort...");
-        txId = ctx.transactionManager.createTxId();
+        if (closed.get()) {
+            if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/abort, already closed");
+            return;
+        }
+        acquireTxId();
         journal = new ArrayList();
         queueIndex.setJournal(journal);
         try {
@@ -155,7 +155,7 @@ public class StoreReadTransactionImpl extends StoreTransactionImpl
                 }
             }
         } catch (Exception e) {
-            throw new StoreException(e.getMessage());
+            throw rollbackFailedCommit("abort", e);
         }
         keys.clear();
         // don't wonder, we are committing the redelivered settings

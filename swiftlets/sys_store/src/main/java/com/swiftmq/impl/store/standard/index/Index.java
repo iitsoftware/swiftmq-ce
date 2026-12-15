@@ -21,6 +21,7 @@ import com.swiftmq.impl.store.standard.StoreContext;
 import com.swiftmq.impl.store.standard.log.DeleteLogAction;
 import com.swiftmq.impl.store.standard.log.InsertLogAction;
 import com.swiftmq.impl.store.standard.log.UpdatePortionLogAction;
+import com.swiftmq.swiftlet.store.StoreException;
 
 import java.util.*;
 
@@ -75,11 +76,11 @@ public abstract class Index {
         return (journal);
     }
 
-    private boolean isMatch(IndexPage current, Comparable key) {
+    private boolean isMatch(IndexPage current, Comparable key) throws StoreException {
         if (ctx.traceSpace.enabled)
             ctx.traceSpace.trace("sys$store", toString() + "/isMatch, key=" + key + ", current=" + current);
         return current.getNumberEntries() == 0 ||
-                current.getMinKey().compareTo(key) <= 0 && current.getMaxKey().compareTo(key) >= 0;
+                current.getRequiredMinKey(this).compareTo(key) <= 0 && current.getRequiredMaxKey(this).compareTo(key) >= 0;
     }
 
     private IndexPage loadPageForKey(Comparable key) throws Exception {
@@ -191,7 +192,7 @@ public abstract class Index {
         if (current == null)
             return null;
         // Just to avoid iterating
-        if (current.getNumberValidEntries() == 0 || current.getMaxKey().compareTo(key) < 0)
+        if (current.getNumberValidEntries() == 0 || current.getRequiredMaxKey(this).compareTo(key) < 0)
             return null;
         for (Iterator iter = current.iterator(); iter.hasNext(); ) {
             IndexEntry entry = (IndexEntry) iter.next();
@@ -238,7 +239,7 @@ public abstract class Index {
             current = getIndexPage(maxPage);
         else
             current = getIndexPage(rootPageNo);
-        while (!(current.getNextPage() == -1 || current.getNumberValidEntries() == 0 || current.getMaxKey().compareTo(entry.getKey()) > 0)) {
+        while (!(current.getNextPage() == -1 || current.getNumberValidEntries() == 0 || current.getRequiredMaxKey(this).compareTo(entry.getKey()) > 0)) {
             current = getIndexPage(current.getNextPage());
         }
         maxPage = addToPage(current, entry);

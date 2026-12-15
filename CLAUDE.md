@@ -17,7 +17,7 @@ SwiftMQ CE is an enterprise messaging router (JMS 1.1, AMQP 0.9.1/1.0, MQTT 3.1/
 - Unit tests use JUnit 5 + Mockito under `src/test/java` of a module, run by maven-surefire-plugin.
 - Modules with unit tests:
   - `swiftlets/sys_topicmanager`: `TopicBrokerTest`, `TopicTransactionTest`, `BrokerSubscriberIdTest` (`com.swiftmq.impl.topic.standard`) and `TopicAnnounceSenderTest` (`com.swiftmq.impl.topic.standard.announce`).
-  - `swiftlets/sys_store`: `StoreVerifierTest` (`...store.standard.index`, page.db fixtures in a temp dir), `StableStoreTest` (`...cache`), `RecoveryManagerTest` (`...recover`), `CheckProcessorTest` (`...processor.check`, online `check` command); `TestStores` builds a test StoreContext (mocked, offline StableStore), `index.PageDbFixture` writes a small intact page.db.
+  - `swiftlets/sys_store`: `StoreVerifierTest` (`...store.standard.index`, page.db fixtures in a temp dir), `StableStoreTest` (`...cache`), `RecoveryManagerTest` (`...recover`), `CheckProcessorTest` (`...processor.check`, online `check` command), `StoreTransactionLeakTest` (`...store.standard`, txId accounting and undo of failed store transactions), `IndexAddCorruptPageTest` (`...index`); `TestStores` builds a test StoreContext (mocked, offline StableStore), `index.PageDbFixture` writes a small intact page.db.
 - `testsuite/` is an integration suite (JUnit 4, sources under `src/main/java`) that runs against live routers; it is compiled but not run by the build.
 
 ## Layout

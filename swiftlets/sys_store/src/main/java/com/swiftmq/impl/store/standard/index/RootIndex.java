@@ -107,7 +107,7 @@ public class RootIndex extends Index {
         if (ctx.traceSpace.enabled)
             ctx.traceSpace.trace("sys$store", toString() + "/splitPage, after, newPage: " + newPage);
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/splitPage...done.");
-        return current.getMaxKey().compareTo(key) > 0 ? current : newPage;
+        return current.getRequiredMaxKey(this).compareTo(key) > 0 ? current : newPage;
     }
 
     protected void add(IndexEntry entry) throws Exception {
@@ -115,11 +115,11 @@ public class RootIndex extends Index {
         if (journal == null)
             throw new NullPointerException("journal is null!");
         IndexPage current = getIndexPage(rootPageNo);
-        while (!(current.getNextPage() == -1 || current.getNumberValidEntries() == 0 || current.getMaxKey().compareTo(entry.getKey()) > 0)) {
+        while (!(current.getNextPage() == -1 || current.getNumberValidEntries() == 0 || current.getRequiredMaxKey(this).compareTo(entry.getKey()) > 0)) {
             current = getIndexPage(current.getNextPage());
         }
         if (current.available() < entry.getLength()) {
-            if (current.getMaxKey().compareTo(entry.getKey()) < 0) {
+            if (current.getRequiredMaxKey(this).compareTo(entry.getKey()) < 0) {
                 if (ctx.traceSpace.enabled)
                     ctx.traceSpace.trace("sys$store", toString() + "/add, entry=" + entry + ", create new page");
                 IndexPage nextPage = getIndexPage(-1);

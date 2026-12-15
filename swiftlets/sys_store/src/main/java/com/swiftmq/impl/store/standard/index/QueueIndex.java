@@ -84,8 +84,13 @@ public class QueueIndex extends Index {
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", toString() + "/add, storeEntry=" + storeEntry);
         Integer pKey = (Integer) storeEntry.message.getPersistentKey();
         if (pKey == null || !referencable) {
-            storeEntry.message.writeContent(pos);
-            pos.flush();
+            try {
+                storeEntry.message.writeContent(pos);
+                pos.flush();
+            } catch (Exception e) {
+                pos.reset(); // the next message must not continue on the pages of this one, which the abort undoes
+                throw e;
+            }
             pKey = Integer.valueOf(pos.getRootPageNo());
             if (referencable) {
                 storeEntry.message.setPersistentKey(pKey);
