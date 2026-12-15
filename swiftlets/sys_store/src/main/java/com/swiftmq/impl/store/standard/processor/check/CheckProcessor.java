@@ -26,6 +26,7 @@ import com.swiftmq.impl.store.standard.processor.check.po.Close;
 import com.swiftmq.impl.store.standard.processor.check.po.EventVisitor;
 import com.swiftmq.impl.store.standard.processor.check.po.RunCheck;
 import com.swiftmq.impl.store.standard.processor.check.po.StartCheck;
+import com.swiftmq.impl.store.standard.recover.RecoveryManager;
 import com.swiftmq.mgmt.Entity;
 import com.swiftmq.swiftlet.threadpool.EventLoop;
 import com.swiftmq.tools.concurrent.Semaphore;
@@ -34,6 +35,7 @@ import com.swiftmq.tools.pipeline.POObject;
 import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +51,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * own event loop with an offline StableStore and a private CacheManager on the copy; it never touches the live store
  * (stable store, cache, reference map). The result goes to the log Swiftlet and to the usage entity 'check'; the copy
  * is always deleted, also on failure and on router shutdown.
+ * <p>
+ * A check with findings writes the marker {@value RecoveryManager#CHECK_REQUIRED_FILENAME} next to page.db. It forces
+ * the consistency check with repair at the next router start, which otherwise only runs after a crash.
  * <p>
  * Thread model: StartCheck and Close run on the control loop "sys$store.check", the copy on the log manager thread
  * (checkpoint), RunCheck on "sys$store.check.verify". The verification has its own loop so that the control loop can
@@ -79,6 +84,7 @@ public class CheckProcessor implements EventVisitor, CheckPointFinishedListener 
     private final StoreContext ctx;
     private final File pageDbFile;
     private final File tmpDir;
+    private final File checkRequiredMarker;
     private final EventLoop eventLoop;
     private final EventLoop verifyLoop;
     private final ReentrantLock lock = new ReentrantLock();
@@ -94,6 +100,7 @@ public class CheckProcessor implements EventVisitor, CheckPointFinishedListener 
         this.ctx = ctx;
         pageDbFile = new File(ctx.stableStore.getFilename()).getAbsoluteFile();
         tmpDir = new File(pageDbFile.getParentFile(), TMP_DIR);
+        checkRequiredMarker = RecoveryManager.checkRequiredMarker(pageDbFile.getPath());
         // Left over if the router was killed during a check
         deleteTmpDir();
         eventLoop = ctx.threadpoolSwiftlet.createEventLoop("sys$store.check", list -> list.forEach(e -> ((POObject) e).accept(CheckProcessor.this)));
@@ -110,6 +117,10 @@ public class CheckProcessor implements EventVisitor, CheckPointFinishedListener 
 
     File getTmpDir() {
         return tmpDir;
+    }
+
+    File getCheckRequiredMarker() {
+        return checkRequiredMarker;
     }
 
     State getState() {
@@ -296,14 +307,20 @@ public class CheckProcessor implements EventVisitor, CheckPointFinishedListener 
             nFindings = result.getFindings().size();
             for (StoreVerifier.Finding finding : result.getFindings())
                 ctx.logSwiftlet.logWarning(NAME, toString() + "/Store check finding: " + finding);
+            // Any finding forces the consistency check at the next router start: it repairs the store and frees
+            // orphaned pages (leaked space only)
+            boolean requested = nFindings > 0 && requestCheckAtNextStart(nFindings);
+            String notRequested = ", unable to request the consistency check, start the router with -D" + RecoveryManager.PROP_ANALYZE + "=true to run it";
             if (result.hasInconsistency()) {
                 status = STATUS_INCONSISTENT;
-                detail = nFindings + " findings in " + nPages + " pages, the store is repaired at the next router start";
+                detail = nFindings + " findings in " + nPages + " pages" + (requested ? ", the store is repaired at the next router start" : notRequested);
                 ctx.logSwiftlet.logError(NAME, toString() + "/Store check: page.db is inconsistent, " + detail);
             } else {
                 status = STATUS_OK;
-                // Orphaned pages are leaked space only, they are freed at the next router start
-                detail = nFindings == 0 ? "no findings in " + nPages + " pages" : nFindings + " findings (orphaned pages only) in " + nPages + " pages";
+                if (nFindings == 0)
+                    detail = "no findings in " + nPages + " pages";
+                else
+                    detail = nFindings + " findings (orphaned pages only) in " + nPages + " pages" + (requested ? ", they are freed at the next router start" : notRequested);
                 ctx.logSwiftlet.logInformation(NAME, toString() + "/Store check: page.db is consistent, " + detail);
             }
         }
@@ -311,6 +328,22 @@ public class CheckProcessor implements EventVisitor, CheckPointFinishedListener 
         if (progressStream != null)
             progressStream.println("+++ " + PROGRESS_LABEL + ": done, status=" + status + ", " + detail);
         publish(status, nPages, nFindings, detail);
+    }
+
+    /**
+     * Writes the check-required marker, never throws.
+     *
+     * @return true if the marker has been written
+     */
+    private boolean requestCheckAtNextStart(int nFindings) {
+        try {
+            Files.writeString(checkRequiredMarker.toPath(), "Store check at " + LocalDateTime.now().format(TIME_FORMAT) + ": " + nFindings + " findings\n");
+            ctx.logSwiftlet.logInformation(NAME, toString() + "/Store check: " + checkRequiredMarker + " written, the consistency check will run at the next router start");
+            return true;
+        } catch (Exception e) {
+            ctx.logSwiftlet.logError(NAME, toString() + "/Store check: unable to write " + checkRequiredMarker + ": " + e);
+            return false;
+        }
     }
 
     private void publish(String status, int nPages, int nFindings, String detail) {

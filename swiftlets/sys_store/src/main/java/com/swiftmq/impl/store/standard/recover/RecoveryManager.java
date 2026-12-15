@@ -24,6 +24,7 @@ import com.swiftmq.impl.store.standard.log.*;
 import com.swiftmq.impl.store.standard.pagedb.PageSize;
 import com.swiftmq.tools.concurrent.Semaphore;
 
+import java.io.File;
 import java.io.FileWriter;
 import java.io.PrintWriter;
 import java.io.RandomAccessFile;
@@ -32,7 +33,12 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
 public class RecoveryManager {
-    static final String PROP_ANALYZE = "swiftmq.store.analyze";
+    public static final String PROP_ANALYZE = "swiftmq.store.analyze";
+    /**
+     * Marker file in the page.db directory, written by the online store check when it has findings. It forces the
+     * consistency check (with repair) at the next start and is deleted once that check has completed.
+     */
+    public static final String CHECK_REQUIRED_FILENAME = "page.db.check-required";
     StoreContext ctx;
     Semaphore checkPointBarriere = null;
     int commits = 0;
@@ -49,6 +55,21 @@ public class RecoveryManager {
         for (int i = 1; i < PageSize.getCurrent(); i++)
             emptyData[i] = 0;
         if (ctx.traceSpace.enabled) ctx.traceSpace.trace("sys$store", this + "/create");
+    }
+
+    /**
+     * @param pageDbFilename the name of page.db
+     * @return the check-required marker next to page.db
+     */
+    public static File checkRequiredMarker(String pageDbFilename) {
+        return new File(new File(pageDbFilename).getAbsoluteFile().getParentFile(), CHECK_REQUIRED_FILENAME);
+    }
+
+    /**
+     * Overridden by tests.
+     */
+    protected IndexAnalyzer createIndexAnalyzer() {
+        return new IndexAnalyzer(ctx);
     }
 
     private void processCommit(List journal) throws Exception {
@@ -188,6 +209,15 @@ public class RecoveryManager {
         rollbacks = 0;
         prepares = 0;
         boolean ccheck = Boolean.parseBoolean(System.getProperty(PROP_ANALYZE, "false"));
+        // Only the recovery start consumes the marker: it checks with repair, the following start without recovery
+        // must not check again
+        File marker = checkRequiredMarker(ctx.stableStore.getFilename());
+        boolean checkRequested = recover && marker.exists();
+        if (checkRequested) {
+            System.out.println("+++ consistency check requested by store check");
+            ctx.logSwiftlet.logInformation("sys$store", this + "/restart, consistency check requested by store check (" + marker + ")");
+            ccheck = true;
+        }
 
         // Restart
         RandomAccessFile logFile = ctx.logManager.getLogFile();
@@ -245,13 +275,17 @@ public class RecoveryManager {
             System.gc();
         }
 
-        IndexAnalyzer analyzer = new IndexAnalyzer(ctx);
+        IndexAnalyzer analyzer = createIndexAnalyzer();
 
         // Consistency check ...
         if (ccheck) {
             System.out.println("+++ consistency check in progress ...");
             analyzer.checkConsistency(recover);
             System.out.println("+++ consistency check done.");
+            // Completed: the store is consistent or repaired. If the check stopped the instance or threw, the marker
+            // stays and the next start checks again.
+            if (checkRequested && !marker.delete() && marker.exists())
+                ctx.logSwiftlet.logError("sys$store", this + "/restart, unable to delete " + marker + ", the consistency check runs again at the next start");
         }
 
         // Analyze...

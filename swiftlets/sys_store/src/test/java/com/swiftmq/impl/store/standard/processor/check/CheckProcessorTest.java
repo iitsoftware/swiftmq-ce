@@ -11,6 +11,7 @@ import com.swiftmq.impl.store.standard.index.StoreVerifier;
 import com.swiftmq.impl.store.standard.log.CheckPointFinishedListener;
 import com.swiftmq.impl.store.standard.processor.check.CheckProcessor.State;
 import com.swiftmq.impl.store.standard.processor.check.po.StartCheck;
+import com.swiftmq.impl.store.standard.recover.RecoveryManager;
 import com.swiftmq.impl.store.standard.transaction.TransactionManager;
 import com.swiftmq.mgmt.Entity;
 import com.swiftmq.mgmt.EntityList;
@@ -201,6 +202,26 @@ class CheckProcessorTest {
         liveStore.sync();
     }
 
+    /**
+     * A page referenced by nobody but not free: leaked space only.
+     */
+    private void writeOrphan() throws Exception {
+        int pageNo = liveStore.getNumberPages();
+        liveStore.ensure(pageNo);
+        Page page = liveStore.createPage(pageNo);
+        page.empty = false;
+        liveStore.put(page);
+        liveStore.sync();
+    }
+
+    private void assertCheckRequested() {
+        File marker = processor.getCheckRequiredMarker();
+        assertEquals(new File(liveStore.getFilename()).getAbsoluteFile().getParentFile(), marker.getParentFile());
+        assertEquals(RecoveryManager.CHECK_REQUIRED_FILENAME, marker.getName());
+        assertTrue(marker.exists(), "findings must request the consistency check at the next router start");
+        verify(ctx.logSwiftlet).logInformation(anyString(), contains("the consistency check will run at the next router start"));
+    }
+
     private List<String> progressLines() {
         List<String> lines = new ArrayList<>();
         for (String line : progress.toString().split("\\R")) {
@@ -282,6 +303,7 @@ class CheckProcessorTest {
         assertNotNull(usage("check-time"));
         assertFalse(processor.getTmpDir().exists(), "the copy must be deleted");
         assertArrayEquals(before, livePageDb());
+        assertFalse(processor.getCheckRequiredMarker().exists(), "a clean result must not request the consistency check");
         verify(ctx.logSwiftlet).logInformation(anyString(), contains("Store check started"));
         verify(ctx.logSwiftlet).logInformation(anyString(), contains("page.db is consistent"));
         verify(ctx.logSwiftlet).logInformation(anyString(), contains("Store check finished, status=ok"));
@@ -327,6 +349,8 @@ class CheckProcessorTest {
         assertArrayEquals(before, livePageDb(), "the live page.db must not be modified");
         assertFalse(new File(liveStore.getFilename() + StoreVerifier.CORRUPT_SUFFIX).exists());
         assertFalse(processor.getTmpDir().exists(), "the copy must be deleted");
+        assertCheckRequested();
+        assertTrue(((String) usage("detail")).endsWith(", the store is repaired at the next router start"), (String) usage("detail"));
         verifyNoInteractions(ctx.cacheManager, ctx.referenceMap);
         // Live store still open and readable
         assertFalse(liveStore.get(0).empty);
@@ -335,6 +359,7 @@ class CheckProcessorTest {
 
     @Test
     void copyIsDeletedWhenTheVerifierThrows() throws Exception {
+        byte[] before = livePageDb();
         AtomicBoolean copyExisted = new AtomicBoolean(false);
         verifierFactory = checkCtx -> new StoreVerifier(checkCtx, false) {
             public Result run(boolean repair) throws Exception {
@@ -351,6 +376,8 @@ class CheckProcessorTest {
         assertEquals(CheckProcessor.STATUS_FAILED, usage("status"));
         assertTrue(((String) usage("detail")).contains("verifier failure"));
         verify(ctx.logSwiftlet).logError(anyString(), contains("Store check failed"));
+        assertFalse(processor.getCheckRequiredMarker().exists(), "a failed check must not request the consistency check");
+        assertArrayEquals(before, livePageDb());
 
         // A failed check does not block the next one
         verifierFactory = null;
@@ -416,6 +443,40 @@ class CheckProcessorTest {
         assertFalse(processor.getTmpDir().exists(), "the copy must be deleted on shutdown");
         assertEquals(CheckProcessor.STATUS_FAILED, usage("status"));
         assertTrue(((String) usage("detail")).contains("aborted by router shutdown"), (String) usage("detail"));
+    }
+
+    @Test
+    void orphanedPagesOnlyRequestTheConsistencyCheck() throws Exception {
+        writeOrphan();
+        byte[] before = livePageDb();
+        assertTrue(start().isSuccess());
+        checkpoint();
+        awaitIdle();
+
+        assertEquals(CheckProcessor.STATUS_OK, usage("status"));
+        assertEquals(1, usage("number-findings"));
+        assertTrue(((String) usage("detail")).endsWith("(orphaned pages only) in " + (MESSAGES + 3) + " pages, they are freed at the next router start"), (String) usage("detail"));
+        assertCheckRequested();
+        assertArrayEquals(before, livePageDb(), "the live page.db must not be modified");
+        assertFalse(processor.getTmpDir().exists(), "the copy must be deleted");
+    }
+
+    @Test
+    void unwritableMarkerDoesNotFailTheCheck() throws Exception {
+        damageLiveStore();
+        byte[] before = livePageDb();
+        // A directory in place of the marker makes writing it fail
+        assertTrue(processor.getCheckRequiredMarker().mkdir());
+        assertTrue(start().isSuccess());
+        checkpoint();
+        awaitIdle();
+
+        assertEquals(CheckProcessor.STATUS_INCONSISTENT, usage("status"));
+        assertTrue(((String) usage("detail")).contains("-D" + RecoveryManager.PROP_ANALYZE + "=true"), (String) usage("detail"));
+        verify(ctx.logSwiftlet).logError(anyString(), contains("unable to write " + processor.getCheckRequiredMarker()));
+        assertArrayEquals(before, livePageDb());
+        assertFalse(processor.getTmpDir().exists(), "the copy must be deleted");
+        assertEquals(State.IDLE, processor.getState());
     }
 
     @Test

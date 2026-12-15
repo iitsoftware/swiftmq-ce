@@ -2,6 +2,8 @@ package com.swiftmq.impl.store.standard.recover;
 
 import com.swiftmq.impl.store.standard.StoreContext;
 import com.swiftmq.impl.store.standard.TestStores;
+import com.swiftmq.impl.store.standard.cache.Page;
+import com.swiftmq.impl.store.standard.index.IndexAnalyzer;
 import com.swiftmq.impl.store.standard.log.*;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,11 +16,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.RandomAccessFile;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
@@ -42,6 +47,45 @@ class RecoveryManagerTest {
     void tearDown() throws Exception {
         logFile.close();
         ctx.cacheManager.close();
+    }
+
+    /**
+     * Records the analyzer of the restart as a spy, optionally with a failing consistency check.
+     */
+    class SpyingRecoveryManager extends RecoveryManager {
+        IndexAnalyzer analyzer;
+        RuntimeException checkFailure;
+
+        SpyingRecoveryManager() {
+            super(RecoveryManagerTest.this.ctx);
+        }
+
+        protected IndexAnalyzer createIndexAnalyzer() {
+            analyzer = spy(super.createIndexAnalyzer());
+            if (checkFailure != null)
+                doThrow(checkFailure).when(analyzer).checkConsistency(anyBoolean());
+            return analyzer;
+        }
+    }
+
+    private File marker() {
+        return RecoveryManager.checkRequiredMarker(ctx.stableStore.getFilename());
+    }
+
+    private void writeMarker() throws Exception {
+        Files.writeString(marker().toPath(), "Store check");
+    }
+
+    /**
+     * A page referenced by nobody but not free: the consistency check frees it.
+     */
+    private int writeOrphan() throws Exception {
+        int pageNo = 2;
+        Page page = ctx.stableStore.createPage(pageNo);
+        page.empty = false;
+        ctx.stableStore.put(page);
+        ctx.stableStore.sync();
+        return pageNo;
     }
 
     private void writeLog(byte[] content) throws Exception {
@@ -132,5 +176,89 @@ class RecoveryManagerTest {
         writeLog(new byte[0]);
         assertDoesNotThrow(() -> new RecoveryManager(ctx).restart(true));
         assertRestartedCleanly();
+    }
+
+    @Test
+    void markerNextToPageDb() {
+        assertEquals(new File(ctx.stableStore.getFilename()).getAbsoluteFile().getParentFile(), marker().getParentFile());
+        assertEquals("page.db.check-required", marker().getName());
+    }
+
+    @Test
+    void markerForcesTheConsistencyCheckAfterANormalShutdown() throws Exception {
+        writeLog(startRecord());
+        int orphan = writeOrphan();
+        writeMarker();
+        SpyingRecoveryManager rm = new SpyingRecoveryManager();
+        rm.restart(true);
+        verify(rm.analyzer).checkConsistency(true);
+        assertTrue(ctx.stableStore.get(orphan).empty, "the requested check must free the orphaned page");
+        assertFalse(marker().exists(), "the marker must be consumed by the completed check");
+        verify(ctx.logSwiftlet).logInformation(anyString(), contains("consistency check requested by store check"));
+        assertRestartedCleanly();
+    }
+
+    @Test
+    void startOnlyLogWithoutMarkerRunsNoCheck() throws Exception {
+        writeLog(startRecord());
+        int orphan = writeOrphan();
+        SpyingRecoveryManager rm = new SpyingRecoveryManager();
+        rm.restart(true);
+        verify(rm.analyzer, never()).checkConsistency(anyBoolean());
+        assertFalse(ctx.stableStore.get(orphan).empty, "no check after a normal shutdown");
+        assertFalse(marker().exists());
+        assertRestartedCleanly();
+    }
+
+    @Test
+    void markerIsKeptWhenTheConsistencyCheckThrows() throws Exception {
+        writeLog(startRecord());
+        writeMarker();
+        SpyingRecoveryManager rm = new SpyingRecoveryManager();
+        rm.checkFailure = new IllegalStateException("check failure");
+        Exception e = assertThrows(IllegalStateException.class, () -> rm.restart(true));
+        assertEquals("check failure", e.getMessage());
+        assertTrue(marker().exists(), "the next start must check again");
+        verify(ctx.logManager, never()).initLogFile();
+    }
+
+    @Test
+    void startWithoutRecoveryAfterTheRecoveryStartChecksOnlyOnce() throws Exception {
+        // StoreSwiftletImpl.startup: startStore(true), stopStore(), startStore(false)
+        writeLog(startRecord());
+        writeMarker();
+        SpyingRecoveryManager first = new SpyingRecoveryManager();
+        first.restart(true);
+        verify(first.analyzer).checkConsistency(true);
+        SpyingRecoveryManager second = new SpyingRecoveryManager();
+        second.restart(false);
+        verify(second.analyzer, never()).checkConsistency(anyBoolean());
+        assertFalse(marker().exists());
+    }
+
+    @Test
+    void startWithoutRecoveryDoesNotConsumeTheMarker() throws Exception {
+        writeLog(startRecord());
+        writeMarker();
+        SpyingRecoveryManager rm = new SpyingRecoveryManager();
+        rm.restart(false);
+        verify(rm.analyzer, never()).checkConsistency(anyBoolean());
+        assertTrue(marker().exists(), "only the recovery start checks with repair and consumes the marker");
+    }
+
+    @Test
+    void analyzePropertyStillForcesTheCheck() throws Exception {
+        writeLog(startRecord());
+        int orphan = writeOrphan();
+        System.setProperty(RecoveryManager.PROP_ANALYZE, "true");
+        try {
+            SpyingRecoveryManager rm = new SpyingRecoveryManager();
+            rm.restart(true);
+            verify(rm.analyzer).checkConsistency(true);
+            assertTrue(ctx.stableStore.get(orphan).empty);
+        } finally {
+            System.clearProperty(RecoveryManager.PROP_ANALYZE);
+            new File("rootindex.analyze").delete();
+        }
     }
 }
